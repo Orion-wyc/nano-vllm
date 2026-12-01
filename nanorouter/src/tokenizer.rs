@@ -93,6 +93,13 @@ impl ChatTemplate {
     fn compile(template: String, source: TemplateSource) -> Result<Self, TokenizerError> {
         let mut env = Environment::new();
         env.set_undefined_behavior(UndefinedBehavior::Lenient);
+        env.add_function("startswith", |value: String, prefix: String| {
+            value.starts_with(&prefix)
+        });
+        env.add_function("endswith", |value: String, suffix: String| {
+            value.ends_with(&suffix)
+        });
+        let template = rewrite_string_methods(template);
         env.add_template_owned("chat", template).map_err(|error| {
             TokenizerError::TemplateCompile {
                 origin: source.to_string(),
@@ -101,6 +108,17 @@ impl ChatTemplate {
         })?;
         Ok(ChatTemplate { env, source })
     }
+}
+
+/// Rewrite the string methods used by common Hugging Face chat templates into
+/// minijinja global functions.
+///
+/// Qwen templates call `content.startswith(...)` and `content.endswith(...)`;
+/// minijinja does not expose those methods on string values.
+fn rewrite_string_methods(template: String) -> String {
+    template
+        .replace("content.startswith(", "startswith(content, ")
+        .replace("content.endswith(", "endswith(content, ")
 }
 
 /// Tokenizer plus optional chat template.
@@ -554,6 +572,32 @@ mod tests {
             }
             other => panic!("expected TemplateCompile, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn renders_startswith_and_endswith_helpers() {
+        let template =
+            "{% if content.startswith('a') and content.endswith('b') %}yes{% else %}no{% endif %}";
+        let compiled = ChatTemplate::compile(
+            template.to_string(),
+            TemplateSource::File(PathBuf::from("inline")),
+        )
+        .expect("compile template");
+        let rendered = compiled
+            .env
+            .get_template("chat")
+            .expect("template")
+            .render(context! { content => "axb" })
+            .expect("render");
+        assert_eq!(rendered, "yes");
+
+        let rendered = compiled
+            .env
+            .get_template("chat")
+            .expect("template")
+            .render(context! { content => "nope" })
+            .expect("render");
+        assert_eq!(rendered, "no");
     }
 
     #[test]

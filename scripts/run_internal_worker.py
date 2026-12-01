@@ -59,12 +59,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--tokenizer", default=None, help="Tokenizer path override")
+    parser.add_argument("--device-id", type=int, default=0, help="NPU device index")
     parser.add_argument("--worker-id", default=None)
     parser.add_argument("--kv-scope", default=None, help="Override the KV object scope")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-num-seqs", type=int, default=32)
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--enforce-eager", dest="enforce_eager", action="store_true", default=True)
+    parser.add_argument("--no-enforce-eager", dest="enforce_eager", action="store_false")
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args(argv)
     args.kv_config_supplied = bool(
@@ -158,6 +161,8 @@ async def serve_regular(args: argparse.Namespace, uvicorn) -> None:
         max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        device_id=args.device_id,
+        enforce_eager=args.enforce_eager,
     )
     try:
         _apply_tokenizer_override(engine.engine, args)
@@ -186,6 +191,8 @@ async def serve_kv_runtime(args: argparse.Namespace, uvicorn) -> None:
         max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        device_id=args.device_id,
+        enforce_eager=args.enforce_eager,
     )
     runtime = None
     try:

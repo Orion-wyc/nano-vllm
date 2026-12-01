@@ -88,6 +88,35 @@ class LLMEngine:
     def has_work(self) -> bool:
         return not self.scheduler.is_finished()
 
+    def _held_seqs(self) -> dict:
+        held = getattr(self, "_held", None)
+        if held is None:
+            held = {}
+            self._held = held
+        return held
+
+    def held_sequence(self, seq_id: int):
+        """Return the sequence kept alive by ``hold_blocks``, if any."""
+        return self._held_seqs().get(int(seq_id))
+
+    def held_count(self) -> int:
+        return len(self._held_seqs())
+
+    def release_held(self, seq_id: int) -> bool:
+        """Detach a held sequence and give its blocks and state slot back."""
+        seq = self._held_seqs().pop(int(seq_id), None)
+        if seq is None:
+            return False
+        self.scheduler.block_manager.deallocate(seq)
+        return True
+
+    def _hold_or_abort(self, seq: Sequence, hold_blocks: bool):
+        if hold_blocks and not seq.is_finished:
+            self.scheduler.detach(seq.seq_id)
+            self._held_seqs()[seq.seq_id] = seq
+        else:
+            self.scheduler.abort(seq.seq_id)
+
     def prefill(self, prompt, sampling_params, hold_blocks: bool = False):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
@@ -106,6 +135,7 @@ class LLMEngine:
         kv = self.model_runner.call("export_kv", block_ids) if block_ids else None
         state = self.model_runner.call("export_state", seq.state_slot) if seq.state_slot >= 0 else None
         result = {
+            "seq_id": seq.seq_id,
             "token_ids": list(seq.token_ids),
             "prompt_token_ids": list(seq.token_ids[:seq.num_prompt_tokens]),
             "num_prompt_tokens": seq.num_prompt_tokens,
@@ -115,8 +145,9 @@ class LLMEngine:
             "state": state,
             "sampling_params": sampling_params,
             "finished": seq.is_finished,
+            "held": hold_blocks and not seq.is_finished,
         }
-        self.scheduler.abort(seq.seq_id)
+        self._hold_or_abort(seq, hold_blocks)
         return result
 
     def prefill_with_prefix(
@@ -127,34 +158,61 @@ class LLMEngine:
         on_block_complete=None,
         state_snapshot: bool = False,
         hold_blocks: bool = True,
+        prefix_block_ids=None,
+        kv_loaded: bool = False,
+        prefix_state_slot: int | None = None,
     ):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         self._validate_request(prompt, sampling_params)
         seq = Sequence(prompt, sampling_params)
         block_size = self.config.kvcache_block_size
+        block_manager = self.scheduler.block_manager
         prefix_blocks = 0
         prefix_tokens = 0
-        if prefix is not None:
+        if prefix_block_ids is not None:
+            prefix_block_ids = [int(block_id) for block_id in prefix_block_ids]
+            prefix_blocks = len(prefix_block_ids)
+            if prefix is not None:
+                declared = int(_prefix_field(prefix, "num_blocks", prefix_blocks))
+                if declared != prefix_blocks:
+                    raise ValueError(
+                        "prefix num_blocks does not match prefix_block_ids"
+                    )
+        elif prefix is not None:
             prefix_blocks = int(_prefix_field(prefix, "num_blocks", 0))
         if prefix_blocks > 0:
-            prefix_tokens = int(_prefix_field(prefix, "num_tokens", 0))
+            if prefix is not None:
+                prefix_tokens = int(
+                    _prefix_field(prefix, "num_tokens", prefix_blocks * block_size)
+                )
+            else:
+                prefix_tokens = prefix_blocks * block_size
             if prefix_tokens != prefix_blocks * block_size:
                 raise ValueError("prefix num_tokens must equal num_blocks * kvcache_block_size")
             if prefix_tokens >= len(prompt) + 1:
                 raise ValueError("prefix must not be longer than the prompt")
-            block_ids = self.scheduler.block_manager.import_prefix_blocks(seq, prefix_blocks)
-            block_tensors = _prefix_field(prefix, "block_tensors")
-            if block_tensors:
-                self.model_runner.call("import_kv_blocks", block_ids, block_tensors)
-            prefix_state = _prefix_field(prefix, "state")
-            if prefix_state is not None:
-                self.model_runner.call("import_state", seq.state_slot, prefix_state)
+            if prefix_block_ids is not None:
+                slot = (
+                    None
+                    if prefix_state_slot is None or int(prefix_state_slot) < 0
+                    else int(prefix_state_slot)
+                )
+                block_manager.attach_blocks(seq, prefix_block_ids, state_slot=slot)
+            else:
+                block_manager.import_prefix_blocks(seq, prefix_blocks)
+            if not kv_loaded:
+                block_tensors = _prefix_field(prefix, "block_tensors")
+                if block_tensors:
+                    self.model_runner.call("import_kv_blocks", list(seq.block_table), block_tensors)
+                prefix_state = _prefix_field(prefix, "state")
+                if prefix_state is not None:
+                    self.model_runner.call("import_state", seq.state_slot, prefix_state)
             seq.num_cached_tokens = prefix_tokens
             if seq.num_cached_tokens >= len(prompt):
                 seq.num_cached_tokens = len(prompt) - 1
             while len(seq.block_table) < seq.num_blocks:
-                seq.block_table.append(self.scheduler.block_manager._allocate_block())
+                seq.block_table.append(block_manager._allocate_block())
         if hold_blocks:
             seq.ignore_eos = True
             seq.max_tokens = max(seq.max_tokens, seq.num_prompt_tokens + 2)
@@ -173,6 +231,7 @@ class LLMEngine:
         kv = self.model_runner.call("export_kv", block_ids) if block_ids else None
         state = self.model_runner.call("export_state", seq.state_slot) if seq.state_slot >= 0 else None
         result = {
+            "seq_id": seq.seq_id,
             "token_ids": list(seq.token_ids),
             "prompt_token_ids": list(seq.token_ids[:seq.num_prompt_tokens]),
             "num_prompt_tokens": seq.num_prompt_tokens,
@@ -182,14 +241,55 @@ class LLMEngine:
             "state": state,
             "sampling_params": sampling_params,
             "finished": seq.is_finished,
+            "held": hold_blocks and not seq.is_finished,
             "prefix_blocks": prefix_blocks,
             "prefix_tokens": prefix_tokens,
         }
-        self.scheduler.abort(seq.seq_id)
+        self._hold_or_abort(seq, hold_blocks)
         return result
+
+    def import_prefilled_blocks(
+        self,
+        token_ids,
+        num_prompt_tokens: int,
+        block_ids,
+        state_slot: int | None,
+        sampling_params: SamplingParams,
+    ):
+        """Attach already-filled blocks (and state) and resume decoding."""
+        token_ids = list(token_ids)
+        num_prompt_tokens = int(num_prompt_tokens)
+        if num_prompt_tokens < 0 or num_prompt_tokens >= len(token_ids):
+            raise ValueError(
+                "num_prompt_tokens must leave at least one completion token: "
+                f"{num_prompt_tokens} vs {len(token_ids)} token ids"
+            )
+        block_ids = [int(block_id) for block_id in block_ids]
+        block_manager = self.scheduler.block_manager
+        sp = sampling_params if sampling_params is not None else SamplingParams()
+        seq = Sequence(token_ids, sp)
+        seq.num_prompt_tokens = num_prompt_tokens
+        slot = None if state_slot is None else int(state_slot)
+        try:
+            block_manager.attach_blocks(
+                seq, block_ids, state_slot=slot if slot is not None and slot >= 0 else None
+            )
+            while len(seq.block_table) < seq.num_blocks:
+                seq.block_table.append(block_manager.allocate_blocks(1)[0])
+            seq.num_cached_tokens = num_prompt_tokens
+            seq.num_scheduled_tokens = 0
+            seq.is_prefill = True
+            seq.status = SequenceStatus.WAITING
+            self.scheduler.add(seq)
+        except BaseException:
+            block_manager.deallocate(seq)
+            raise
+        return seq.seq_id, list(seq.completion_token_ids)
 
     def import_prefilled(self, result):
         if result.get("finished"):
+            if result.get("held") and result.get("seq_id") is not None:
+                self.release_held(result["seq_id"])
             return None, list(result["token_ids"][result["num_prompt_tokens"]:])
         sp = result["sampling_params"]
         seq = Sequence(result["token_ids"], sp)
@@ -204,6 +304,10 @@ class LLMEngine:
             seq.block_table.append(self.scheduler.block_manager._allocate_block())
         if result.get("state") is not None:
             self.model_runner.call("import_state", seq.state_slot, result["state"])
+        if result.get("held") and result.get("seq_id") is not None:
+            # ``prefill_with_prefix`` kept the source blocks alive; the KV is
+            # now copied into ``seq``'s own blocks, so the source is done.
+            self.release_held(result["seq_id"])
         self.scheduler.add(seq)
         return seq.seq_id, list(seq.completion_token_ids)
 

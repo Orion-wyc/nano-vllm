@@ -35,6 +35,28 @@ class Scheduler:
                 return True
         return False
 
+    def detach(self, seq_id: int, deallocate: bool = False) -> bool:
+        """Remove a sequence from the scheduler, optionally keeping its blocks.
+
+        With ``deallocate=False`` the sequence leaves the queues but keeps its
+        block table and state slot, which is how the engine holds prefill
+        output for a pool put or a transfer-engine pull.
+        """
+        for container in (self.waiting, self.running):
+            for seq in list(container):
+                if seq.seq_id != seq_id:
+                    continue
+                container.remove(seq)
+                if deallocate:
+                    self.block_manager.deallocate(seq)
+                return True
+        return False
+
+    def contains(self, seq_id: int) -> bool:
+        return any(
+            seq.seq_id == seq_id for seq in (*self.waiting, *self.running)
+        )
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
         num_batched_tokens = 0

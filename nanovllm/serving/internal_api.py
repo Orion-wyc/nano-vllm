@@ -452,7 +452,10 @@ async def _generate_from_prefix(
     prefix_match: PrefixMatchBody,
 ) -> AsyncIterator[dict[str, Any]]:
     prefix = build_prefix_payload(prefix_match)
-    result = await _invoke(prefill, token_ids, sampling_params, prefix)
+    kwargs = {}
+    if _accepts_keyword(prefill, "request_id"):
+        kwargs["request_id"] = request_id
+    result = await _invoke(prefill, token_ids, sampling_params, prefix, **kwargs)
 
     add_prefilled = getattr(engine_router, "add_prefilled", None)
     stream = getattr(engine_router, "stream", None)
@@ -476,6 +479,9 @@ def _prefill_event(
     num_prompt_tokens = int(result.get("num_prompt_tokens") or 0)
     completion = all_tokens[num_prompt_tokens:]
     text = _decode_text(engine_router, completion)
+    transfer = result.get("kv_transfer_params")
+    if transfer is None:
+        transfer = kv_transfer_params
     return {
         "request_id": request_id,
         "token_ids": completion,
@@ -485,7 +491,7 @@ def _prefill_event(
         "finish_reason": result.get("finish_reason") or "length",
         "num_prompt_tokens": num_prompt_tokens or len(all_tokens),
         "num_generated_tokens": len(completion),
-        "kv_transfer_params": kv_transfer_params,
+        "kv_transfer_params": transfer,
     }
 
 

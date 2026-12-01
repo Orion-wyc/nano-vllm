@@ -1,0 +1,24 @@
+# nano-vllm runtime and A3 deployment dependencies.
+# Python 3.12 is required by the pinned torch_npu wheel.
+#
+# CPU-only development can skip torch_npu and mooncake:
+#   pip install torch==2.9.0 transformers==5.5.4 tokenizers==0.22.2 \
+#     numpy==1.26.4 xxhash==4.0.2 tqdm fastapi uvicorn pydantic httpx
+
+torch==2.9.0
+torch_npu==2.9.0.post9
+
+transformers==5.5.4
+tokenizers==0.22.2
+numpy==1.26.4
+xxhash==4.0.2
+tqdm==4.70.1
+
+fastapi==0.162.0
+uvicorn==0.54.0
+pydantic==2.13.4
+httpx==0.28.1
+
+# Classic Mooncake Store client plus Transfer Engine for A3.
+# This wheel provides libmooncake_store.so and the Python bindings.
+mooncake-transfer-engine-npu==0.3.14

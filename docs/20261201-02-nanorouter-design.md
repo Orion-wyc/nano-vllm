@@ -9,7 +9,7 @@
 - 新增 `nanorouter/`，纯 Rust 实现的对外 EntryPoint。
 - 新增 worker 内部 KV 协议，nano-vllm 只作为 P/D/Regular 计算节点。
 - P/D KV 传输只走 Mooncake TransferEngine，D 实例 Pull。
-- 前缀查询只走 Mooncake native C API，无 HTTP 兜底。
+- 前缀查询只走 Mooncake 官方 Rust crate `mooncake_store`（native C API 的安全封装），无 HTTP 兜底。
 - Mooncake 连接参数只从 `MOONCAKE_CONFIG_PATH` 读取。
 - worker 的 KV 行为通过一份 `kv-transfer-config` 传递，结构对齐参考仓库的 `MoRIIOConfig`。
 
@@ -22,7 +22,7 @@ flowchart LR
     C[client] --> NR[nanorouter<br/>Rust entrypoint]
     NR -->|"token_ids + prefix_match"| P[prefill worker]
     NR -->|"token_ids + kv_transfer_params"| D[decode worker]
-    NR -->|"native batch_is_exist"| MS[(Mooncake Store)]
+    NR -->|"mooncake_store batch_is_exist"| MS[(Mooncake Store)]
     P -->|"池化 Put / 前缀 Get"| MS
     D -->|"池化 Get"| MS
     P -->|"注册 KV/state 显存"| TE[TransferEngine]
@@ -62,11 +62,13 @@ nanorouter/
       mod.rs
       keys.rs          # 与 Python 一致的链式哈希
       matcher.rs       # 连续命中、H/S、reason
-      mooncake.rs      # native C API FFI
+      mooncake.rs      # mooncake_store 客户端与批量查询
     metrics.rs
 ```
 
-依赖：`axum`、`tokio`、`reqwest`、`tokenizers`、`minijinja`、`sha2`、`hex`、`libloading`、`serde`、`serde_json`、`tracing`、`metrics`。
+依赖：`axum`、`tokio`、`reqwest`、`tokenizers`、`minijinja`、`sha2`、`hex`、`mooncake_store`、`serde`、`serde_json`、`tracing`、`metrics`。
+
+`mooncake_store` 是 Mooncake 官方的 Rust 安全封装，通过 `dlopen` feature 在运行时加载 `libmooncake_store.so`，`MooncakeStore` 实现了 `Send + Sync`，可以直接放进 `Arc` 共享。
 
 ### 3.2 配置
 
@@ -125,7 +127,8 @@ NANO_ROUTER_WORKERS=prefill=http://10.0.0.1:8101,decode=http://10.0.0.2:8102
 - Router 与所有 worker 指向同一个文件。
 - 整数字节和 `"64MB"` / `"1GB"` 字符串都接受。
 - 不采用 `global_segment_size=0`。示例值是已验证的 64 MiB / 16 MiB。
-- 动态库优先按 rpath 和 site-packages 查找；非标准安装用可选的 `MOONCAKE_LIB_DIR` 指定目录，不参与 Store 配置。
+- 动态库需在运行时可见（`LD_LIBRARY_PATH` 或构建时 rpath），不通过环境变量修改 Store 配置。
+- Rust crate 用 git tag `v0.3.14` 加 `dlopen` feature，不依赖源码树构建；运行库路径由 `MOONCAKE_STORE_LIBRARY` 指向 `.venv` 内 wheel 自带的 `libmooncake_store.so`。
 
 ### 3.3 启动流程
 
@@ -133,7 +136,7 @@ NANO_ROUTER_WORKERS=prefill=http://10.0.0.1:8101,decode=http://10.0.0.2:8102
 1. 读 Router 环境变量
 2. 读 MOONCAKE_CONFIG_PATH 并校验
 3. 加载 tokenizer.json 与 chat template
-4. 加载 libmooncake_store.so，解析符号，创建 store 并 setup
+4. 通过 `dlopen` 加载 `libmooncake_store.so`，创建 `MooncakeStore`，`setup()` 后执行 `health_check()`
 5. 拉取所有 worker 的 /internal/info，校验 role、model、scope、block_size、fingerprint
 6. 启动周期健康检查
 7. 对外监听
@@ -179,46 +182,62 @@ state_key(h) = "nano:state:v1:{scope}:{hex(h)}"
 
 固定向量的 Python/Rust key 对拍作为门禁。
 
-#### 3.5.2 native FFI
+#### 3.5.2 Rust Store 客户端
 
-运行时 `libloading` 加载，声明参考 `../torch_tutorial/mooncake_demo/rust_match/src/native.rs`：
+使用 Mooncake 官方 crate `mooncake_store`，通过 `dlopen` 后端加载 wheel 内的 `libmooncake_store.so`，不手写 FFI，也不需要 bindgen 或 C++ 构建。
+
+```toml
+[dependencies]
+mooncake_store = { git = "https://github.com/kvcache-ai/Mooncake", tag = "v0.3.14", default-features = false, features = ["dlopen"] }
+```
 
 ```rust
-type RawStore = *mut c_void;
+use std::sync::Arc;
+use mooncake_store::MooncakeStore;
 
-unsafe extern "C" {
-    fn mooncake_store_create() -> RawStore;
-    fn mooncake_store_destroy(store: RawStore);
-    fn mooncake_store_setup(
-        store: RawStore,
-        local_hostname: *const c_char,
-        metadata_server: *const c_char,
-        global_segment_size: u64,
-        local_buffer_size: u64,
-        protocol: *const c_char,
-        device_name: *const c_char,
-        master_server_addr: *const c_char,
-    ) -> c_int;
-    fn mooncake_store_batch_is_exist(
-        store: RawStore,
-        keys: *const *const c_char,
-        count: usize,
-        results_out: *mut c_int,
-    ) -> c_int;
-}
+mooncake_store::load_library(&cfg.store_library)?;
+let store = Arc::new(MooncakeStore::new()?);
+store.setup(
+    &cfg.local_hostname,
+    &cfg.metadata_server,
+    cfg.global_segment_size,
+    cfg.local_buffer_size,
+    &cfg.protocol,
+    &cfg.device_name,
+    &cfg.master_server_address,
+)?;
+store.health_check()?;
+
+let keys: Vec<&str> = block_keys.iter().map(String::as_str).collect();
+let hits: Vec<bool> = store.batch_is_exist(&keys)?;
 ```
 
 实现约束：
 
-- `rc != 0` 视为本次查询失败，按未命中处理。
-- 单 key 负值视为未确认，置 `false`。
-- 阻塞调用统一 `spawn_blocking`，信号量限制在途。
-- 按 `NANO_ROUTER_PREFIX_QUERY_BATCH` 分批，失败后保留已确认前缀。
+- `batch_is_exist` 接收 `&[&str]`，返回 `Result<Vec<bool>, StoreError>`。整体返回 `Err` 时本批全部按未命中处理，并保留此前已确认的前缀。
+- `MooncakeStore` 是 `Send + Sync`，用 `Arc` 共享；方法本身阻塞，统一放 `spawn_blocking`，用信号量限制在途数量。
+- 按 `NANO_ROUTER_PREFIX_QUERY_BATCH` 分批，失败后不再查询后续批次。
 - `local_hostname` 取配置文件；为空时 UDP 探测本机出口 IP，回退 `127.0.0.1`。
+- 启动阶段用 `health_check()` 确认 master 可达，失败拒绝启动。
 
-性能参考（同机 loopback，Mooncake 0.3.14）：
+构建与运行前提：
 
-| blocks | HTTP 逐 key | native 逐 key | native 批量 |
+- `dlopen` 后端使用 crate 内预生成的绑定，不需要 `store_c.h`、libclang 或静态链接。
+- 运行库路径由 `MOONCAKE_STORE_LIBRARY` 指定，通常在启动脚本里指向 `.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so`；也可以调用 `mooncake_store::load_library(path)`。
+- 该路径就是 Python wheel 自带的同一个库，Python worker 和 Rust Router 共用，避免两套 Mooncake 客户端版本漂移。
+- 库缺失或版本不匹配在 M0 阶段直接暴露，不等到联调。
+- 如果以后需要静态链接，可以切回默认的 `link` feature，并准备 Mooncake CMake 构建树和 `store_c.h`。
+
+两套 Rust 客户端要区分：
+
+| crate | 用途 | 适用 |
+| --- | --- | --- |
+| `mooncake_store` | 经典 Store 客户端，`new/setup/batch_is_exist` | 与现有 Python `MooncakeDistributedStore` 部署一致，首选 |
+| `mooncake_store_client` | Store-RS，Redis metadata、TENT/classic TE、`tenant(...)` | 部署使用 Store-RS 时切换 |
+
+性能参考（同机 loopback，Mooncake 0.3.14，Rust crate 底层仍是同一套 C API）：
+
+| blocks | HTTP 逐 key | C API 逐 key | Rust crate 批量 |
 | ---: | ---: | ---: | ---: |
 | 64 | 22.1 ms | 4.0 ms | 0.14 ms |
 | 256 | 91.6 ms | 13.7 ms | 0.35 ms |
@@ -230,7 +249,7 @@ unsafe extern "C" {
 flowchart TD
     A[token_ids] --> B[按 block_size 切块]
     B --> C[链式哈希生成 kv/state keys]
-    C --> D[分批 native batch_is_exist]
+    C --> D[分批 mooncake_store batch_is_exist]
     D --> E{连续命中且状态齐?}
     E -->|否| F[截断]
     E -->|是| G[继续]
@@ -258,11 +277,11 @@ worker 上报 `kv_capabilities.pool=false` 时，Router 跳过前缀查询，直
 
 ### 3.6 tenant 限制
 
-Mooncake 0.3.14 的 C API 不带 `tenant_id`。处理方式：
+Mooncake 0.3.14 的经典 C API 和 `mooncake_store` crate 的 `setup` 都不接收 `tenant_id`。处理方式：
 
-1. `dlsym` 探测带 tenant 的扩展符号，存在则使用。
-2. 不存在时把配置文件的 `tenant_id` 拼进 `scope`，做 key 命名空间隔离。
-3. 启动日志打印库版本和实际隔离方式。
+1. 部署使用 Store-RS 时，改用 `mooncake_store_client`，tenant 通过 builder 的 `.tenant(...)` 绑定。
+2. 使用经典客户端时，把配置文件的 `tenant_id` 拼进 `scope`，做 key 命名空间隔离。
+3. 启动日志打印实际使用的客户端类型和隔离方式。
 
 验收必须包含跨租户同 key 不可见的测试。
 
@@ -553,7 +572,98 @@ worker 只接收一份 `kv-transfer-config`，结构对齐参考仓库的 `MoRII
 
 ---
 
-## 5. 关键流程
+## 5. 开发与部署环境
+
+### 5.1 Python 环境
+
+项目使用仓库根目录下的 `.venv`，已在 `.gitignore` 中忽略。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -U pip
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+`requirements.txt` 固定了 A3 部署使用的版本：
+
+| 包 | 版本 |
+| --- | --- |
+| torch | `2.9.0`（镜像提供 `+cpu` 构建） |
+| torch_npu | `2.9.0.post9` |
+| transformers | `5.5.4` |
+| tokenizers | `0.22.2` |
+| mooncake-transfer-engine-npu | `0.3.14` |
+| fastapi / uvicorn / pydantic / httpx | `0.162.0` / `0.54.0` / `2.13.4` / `0.28.1` |
+
+验证：
+
+```bash
+.venv/bin/python -c "import torch, torch_npu, mooncake; from mooncake.store import MooncakeDistributedStore; print(torch.__version__, torch_npu.__version__)"
+```
+
+CPU 节点上 `torch.npu.is_available()` 为 `False` 属于预期。NPU 节点先 `source /home/developer/Ascend/cann-9.3.0/set_env.sh`。
+
+`npu-dev` 会同步整个仓库目录，包括 `.venv`，远端不需要重复安装。当前 `.venv` 约 1.1 GB，同步时间需要计入验证成本。
+
+### 5.2 Rust 环境
+
+已验证的版本：
+
+```text
+cargo 1.95.0
+rustc 1.95.0
+CARGO_HOME=/mnt/workspace/Envs/vllm_dev/cargo
+crates.io 镜像：rsproxy.cn
+```
+
+`nanorouter` 依赖 Mooncake 官方 crate，使用 `dlopen` 后端：
+
+```toml
+[dependencies]
+mooncake_store = { git = "https://github.com/kvcache-ai/Mooncake", tag = "v0.3.14", default-features = false, features = ["dlopen"] }
+```
+
+`dlopen` 后端使用仓库内预生成的绑定，不需要 bindgen、libclang 或 C++ 构建。运行时指定 wheel 内的库：
+
+```bash
+export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
+```
+
+也可以在代码里调用 `mooncake_store::load_library(path)`。
+
+已验证内容：
+
+- crate 能编译并加载 wheel 内的 `libmooncake_store.so`。
+- `MooncakeStore::new()`、`setup()`、`health_check()`、`batch_is_exist()` 可用。
+- `batch_is_exist` 接收 `&[&str]`，返回 `Vec<bool>`。
+- Rust 客户端能查到 Python 客户端写入的 key，前提是写入端进程仍然存活。
+
+### 5.3 Mooncake 运行
+
+```bash
+.venv/bin/mooncake_master --rpc_port=50051 --metrics_port=9003
+```
+
+```bash
+export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
+```
+
+经典 Store 的对象落在写入 client 的 segment 里。写入 client 退出后，对象不再可见。因此：
+
+- P/D worker 必须保持进程存活，直到对应 KV 被消费或过期。
+- Router 只依赖 master 元数据做存在性查询，但对象 owner 必须在线。
+- 验证前缀命中时，写入端进程不能提前退出。
+
+### 5.4 依赖来源
+
+| 依赖 | 来源 |
+| --- | --- |
+| Python 包 | 华为云 PyPI 镜像 `https://repo.huaweicloud.com/repository/pypi/simple` |
+| Rust crates | `rsproxy.cn` |
+| Mooncake Python 包 | `mooncake-transfer-engine-npu==0.3.14` |
+| Mooncake Rust crate | GitHub `kvcache-ai/Mooncake` tag `v0.3.14` |
+
+## 6. 关键流程
 
 ### 5.1 普通请求
 
@@ -605,13 +715,13 @@ sequenceDiagram
 
 ---
 
-## 6. 实施阶段
+## 7. 实施阶段
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| A0 | `nanorouter/` 骨架、配置、tokenizer、chat template | token IDs 与 Python 一致 |
+| A0 | `nanorouter/` 骨架、配置、tokenizer、chat template、`.venv` 与 `requirements.txt`、crate 探针 | token IDs 与 Python 一致；crate 能加载 wheel 内库 |
 | A1 | worker 注册、健康、断路器、inflight、普通代理 | 杀掉 worker 后不再派发 |
-| A2 | native FFI、链式哈希、PrefixPlan | Rust key 与 Python 一致；查询结果一致 |
+| A2 | `mooncake_store` 客户端、链式哈希、PrefixPlan | Rust key 与 Python 一致；写入端存活时跨进程查询一致 |
 | A3 | prefix_aware、P/D 编排、SSE、usage | 相同前缀第二次命中；P/D 通过 |
 | B0 | `layout.py`、内部 API、`kv-transfer-config` 解析 | Router 能发现布局；配置错误拒绝启动 |
 | B1 | TE 注册、handoff、D Pull、Notify | D 直拉成功；P 收到 notify 后才释放 |
@@ -631,7 +741,7 @@ B2 -> 池化联调
 
 ---
 
-## 7. 决策
+## 8. 决策
 
 ### 已确认
 
@@ -639,7 +749,10 @@ B2 -> 池化联调
 | --- | --- |
 | Router | 自研 `nanorouter/`，纯 Rust |
 | 历史兼容 | 不考虑，删除旧实现 |
-| 查询后端 | Mooncake native 批量，无 HTTP 兜底 |
+| 查询后端 | Mooncake 官方 `mooncake_store` crate 批量，无 HTTP 兜底 |
+| Store 客户端 | 经典 `mooncake_store`，git tag `v0.3.14`，`dlopen` feature |
+| 运行库路径 | `MOONCAKE_STORE_LIBRARY` 指向 `.venv` 内 wheel 的 `libmooncake_store.so` |
+| Python 环境 | 仓库根目录 `.venv`，依赖由 `requirements.txt` 固定 |
 | Mooncake 配置 | 只认 `MOONCAKE_CONFIG_PATH` |
 | worker KV 配置 | 一份 `kv-transfer-config`，结构对齐参考仓库 |
 | KV 传输 | 只走 TE，D Pull |
@@ -663,14 +776,15 @@ B2 -> 池化联调
 
 ---
 
-## 8. 风险与应对
+## 9. 风险与应对
 
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
 | Rust tokenizer 与 Python 不一致 | key 不同、输出偏移 | 对拍测试 + CI 门禁 |
 | chat template 结构变化 | chat 请求失败 | 启动解析，失败即退出 |
-| C API 版本/符号不匹配 | 无法查询 | 启动 `dlsym` 校验 |
-| tenant 不被 C API 支持 | 隔离失效 | 探测扩展符号；否则 scope 隔离并验证 |
+| `mooncake_store` / 运行库版本不匹配 | 无法查询 | M0 已验证 v0.3.14 + `dlopen`；git tag 和 wheel 版本固定 |
+| 写入 client 退出后对象不可见 | 前缀命中率下降或 miss | P/D worker 保持存活；验证脚本保持写入端进程 |
+| tenant 不被经典客户端支持 | 隔离失效 | 改用 `mooncake_store_client`，或用 scope 隔离并验证 |
 | native 调用阻塞 | 吞吐受限 | `spawn_blocking` + 信号量 + 分批 |
 | 布局漂移 | 读到错误 KV | 启动校验 fingerprint |
 | P block 提前释放 | D 读脏数据 | pin + notify + 超时 |
@@ -679,11 +793,11 @@ B2 -> 池化联调
 
 ---
 
-## 9. 验收清单
+## 10. 验收清单
 
 - token IDs 与 Python 完全一致。
 - Rust 前缀 key 与 Python 完全一致。
-- native 查询结果与 Python `batch_is_exist` 一致。
+- `mooncake_store` 查询结果与 Python `batch_is_exist` 一致（写入端进程存活）。
 - 相同前缀第二次请求 `prefix_hit_blocks > 0`，`resume_position` 正确。
 - 杀掉 worker 后断路器打开，不再派发。
 - P/D 端到端通过，usage 与 finish_reason 正确。
@@ -694,11 +808,14 @@ B2 -> 池化联调
 
 ---
 
-## 10. 参考文件
+## 11. 参考文件
 
 | 主题 | 路径 |
 | --- | --- |
-| native C API 封装 | `../torch_tutorial/mooncake_demo/rust_match/src/native.rs` |
+| Mooncake Store Rust API | https://kvcache-ai.github.io/Mooncake/api-reference/rust/mooncake-store.html |
+| Mooncake Store Rust Guide | https://kvcache-ai.github.io/Mooncake/api-reference/rust/store-rs.html |
+| Mooncake Transfer Engine Rust API | https://kvcache-ai.github.io/Mooncake/api-reference/rust/transfer-engine.html |
+| native C API 行为参考 | `../torch_tutorial/mooncake_demo/rust_match/src/native.rs` |
 | native 性能对比 | `../torch_tutorial/mooncake_demo/rust_match/BENCHMARK.md` |
 | Router 前缀查询参考 | `../cann-deepinfer-recipe/router/src/backend/prefix_store.rs` |
 | 前缀契约 | `../cann-deepinfer-recipe/docs/modules/kv-cache-pooling/REQ-KVP-02-prefix-matcher.md` |

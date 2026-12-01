@@ -22,6 +22,30 @@ A lightweight vLLM implementation built from scratch.
 pip install git+https://github.com/GeeeekExplorer/nano-vllm.git
 ```
 
+## Development Environment
+
+Python 3.12 is required. The repository uses a local `.venv` (git-ignored) and
+pinned dependencies:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -U pip
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+`requirements.txt` targets A3 deployment: torch 2.9.0, torch_npu 2.9.0.post9,
+transformers 5.5.4, and mooncake-transfer-engine-npu 0.3.14.
+
+The planned `nanorouter/` service uses Mooncake's official `mooncake_store`
+crate with the `dlopen` feature. Point it at the library shipped by the wheel:
+
+```bash
+export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
+```
+
+When verifying through `npu-dev`, the whole repository is synced, including
+`.venv`.
+
 ## Ascend NPU (A3)
 
 nano-vllm can run on Ascend 910_93 (A3) with `torch_npu`. The port keeps the CUDA

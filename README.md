@@ -66,6 +66,9 @@ remote A3 verification with `npu-dev`, limitations, and reproduction steps.
 计算节点，通过内部协议注册。设计见
 [docs/20261201-02-nanorouter-design.md](docs/20261201-02-nanorouter-design.md)。
 
+部署和验证步骤见
+[docs/DEPLOYMENT_VERIFICATION.md](docs/DEPLOYMENT_VERIFICATION.md)。
+
 旧的 Python API Server、vllm-router 集成和 HTTP/store KV 中转将随本次改造移除。
 
 ## Model Download

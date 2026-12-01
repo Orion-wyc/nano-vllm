@@ -103,6 +103,37 @@ impl PrefixService {
     }
 }
 
+/// Counters for prefix planning, exposed on `GET /stats`.
+#[derive(Default)]
+pub struct PrefixStats {
+    queries: AtomicU64,
+    hit_requests: AtomicU64,
+    hit_blocks: AtomicU64,
+    hit_tokens: AtomicU64,
+}
+
+impl PrefixStats {
+    fn record(&self, plan: &PrefixPlan) {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        if plan.matched_blocks > 0 {
+            self.hit_requests.fetch_add(1, Ordering::Relaxed);
+            self.hit_blocks
+                .fetch_add(plan.matched_blocks as u64, Ordering::Relaxed);
+            self.hit_tokens
+                .fetch_add(plan.hit_tokens as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "prefix_queries": self.queries.load(Ordering::Relaxed),
+            "prefix_hit_requests": self.hit_requests.load(Ordering::Relaxed),
+            "prefix_hit_blocks": self.hit_blocks.load(Ordering::Relaxed),
+            "prefix_hit_tokens": self.hit_tokens.load(Ordering::Relaxed),
+        })
+    }
+}
+
 /// Shared router state.
 pub struct AppState {
     pub config: Arc<RouterConfig>,
@@ -112,6 +143,7 @@ pub struct AppState {
     pub pd: PdOrchestrator,
     pub prefix: Option<Arc<PrefixService>>,
     pub prefix_timeout: Duration,
+    pub stats: PrefixStats,
     created: u64,
     requests: AtomicU64,
 }
@@ -139,6 +171,7 @@ impl AppState {
             proxy,
             pd,
             prefix,
+            stats: PrefixStats::default(),
             created: unix_seconds(),
             requests: AtomicU64::new(0),
         }
@@ -157,7 +190,22 @@ impl AppState {
             return PrefixPlan::empty(token_ids.len(), MatchReason::NoCandidate);
         };
         match tokio::time::timeout(self.prefix_timeout, service.plan(&info, token_ids)).await {
-            Ok(plan) => plan,
+            Ok(plan) => {
+                if std::env::var_os("NANO_ROUTER_DEBUG_PREFIX").is_some() {
+                    eprintln!(
+                        "nanorouter: prefix plan role={} prompt={} matched={} hit={} reason={} state={} first_hash={}",
+                        role.as_str(),
+                        plan.prompt_tokens,
+                        plan.matched_blocks,
+                        plan.hit_tokens,
+                        plan.reason.as_str(),
+                        plan.state_key.is_some(),
+                        plan.block_hashes.first().map(String::as_str).unwrap_or("-")
+                    );
+                }
+                self.stats.record(&plan);
+                plan
+            }
             Err(_) => PrefixPlan::empty(token_ids.len(), MatchReason::MissingOrUnconfirmed),
         }
     }
@@ -167,6 +215,7 @@ impl AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/stats", get(stats))
         .route("/v1/models", get(models))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
@@ -190,6 +239,10 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "prefix_queries": state.prefix.is_some(),
         "workers": workers,
     }))
+}
+
+async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.stats.snapshot())
 }
 
 async fn models(State(state): State<Arc<AppState>>) -> impl IntoResponse {

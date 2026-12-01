@@ -706,3 +706,22 @@ fn worker_role_strings_round_trip() {
         assert_eq!(role.as_str(), text);
     }
 }
+
+#[tokio::test]
+async fn stats_endpoint_reports_prefix_counters() {
+    let worker = MockWorker::start("R", "scope-a").await;
+    let config = router_config(vec![worker.spec()], Mode::Regular, 2, 2);
+    let (base, handle) = serve(state_with(config, registry_for(&[], 2))).await;
+
+    let response = reqwest::get(format!("{base}/stats"))
+        .await
+        .expect("stats request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("stats json");
+    assert_eq!(body["prefix_queries"], 0);
+    assert_eq!(body["prefix_hit_requests"], 0);
+    assert_eq!(body["prefix_hit_blocks"], 0);
+    assert_eq!(body["prefix_hit_tokens"], 0);
+
+    handle.abort();
+}

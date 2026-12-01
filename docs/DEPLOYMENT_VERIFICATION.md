@@ -11,6 +11,8 @@
 | 链式前缀键 | 已实现，与 Python 对拍 | `nanorouter/src/prefix/keys.rs` |
 | Mooncake `dlopen` 客户端与批量查询 | 已实现 | `nanorouter/src/prefix/mooncake.rs` |
 | 原生查询端到端验证 | 已实现 | `scripts/verify_nanorouter_native_query.py` |
+| PrefixMatcher、H/S 与 reason | 已实现 | `nanorouter/src/prefix/matcher.rs` |
+| 前缀匹配端到端验证 | 已实现 | `scripts/verify_nanorouter_prefix_match.py` |
 | KV 布局契约 | 已实现 | `nanovllm/serving/layout.py` |
 | `kv-transfer-config` 解析 | 已实现 | `nanovllm/serving/kv_transfer_config.py` |
 | 部署前置检查 | 已实现 | `scripts/verify_nanorouter_prereq.py` |
@@ -242,15 +244,17 @@ cargo run --release
 - cargo fmt / clippy / test
 - 前置检查
 - 原生查询端到端
+- 前缀匹配端到端
 
 最近一次运行的输出摘要：
 
 ```text
 36 passed, 11 subtests passed
 All checks passed
-35 passed; 0 failed; 1 ignored
+48 passed; 0 failed; 1 ignored
 prerequisite: 10 passed, 1 warned, 0 failed
 native query: hits=[True, False]
+prefix match: full hit / partial hit / state miss / no state all pass
 ALL CHECKS PASSED
 ```
 
@@ -302,11 +306,43 @@ MOONCAKE_CONFIG_PATH=/path/to/mooncake.json \
 | --- | --- | --- |
 | Python 契约 | `pytest tests/test_layout.py tests/test_kv_transfer_config.py tests/test_prefix_key_parity.py` | 36 passed |
 | Python 风格 | `ruff check ...` | 通过 |
-| Rust 单测 | `cargo test` | 35 passed，1 ignored |
+| Rust 单测 | `cargo test` | 48 passed，1 ignored |
 | Rust 风格 | `cargo fmt --check` / `cargo clippy --all-targets` | 通过 |
 | 跨语言 key | `tests/test_prefix_key_parity.py` | 与 Rust fixture 一致 |
 | 原生查询 | `scripts/verify_nanorouter_native_query.py` | `[True, False]` |
+| 前缀匹配 | `scripts/verify_nanorouter_prefix_match.py` | 6 个场景全部通过 |
 | 部署前置 | `scripts/verify_nanorouter_prereq.py` | 10 PASS / 1 WARN |
+
+### 7.5 前缀匹配端到端
+
+```bash
+.venv/bin/python scripts/verify_nanorouter_prefix_match.py
+```
+
+脚本启动临时 master，用 Python 写入 KV/state 对象，再用 Rust `prefix_probe` 执行匹配。覆盖场景：
+
+| 场景 | 预期 |
+| --- | --- |
+| 全部命中 | `hit_tokens = candidate_tokens`，`reason = hit` |
+| 分批查询 | `batch_size=2` 时结果与单批一致 |
+| 部分命中 | 只写第一个 block，`reason = partial_hit` |
+| 单候选 | 一个 block 命中时 `reason = hit` |
+| 状态缺失 | state 边界缺失时回退到上一个边界 |
+| 无状态布局 | `state_key = null`，只查 KV |
+
+最近一次结果：
+
+```text
+plan.full_hit           ok
+plan.full_hit_batched   ok
+plan.partial_hit        ok
+plan.single_candidate   ok
+plan.state_missing      ok
+plan.no_state           ok
+ok True
+```
+
+`resume_position` 始终等于 `max(0, hit_tokens - block_size)`，最后一个命中 block 留给 worker 重算。
 
 ## 8. 故障排查
 
@@ -333,6 +369,8 @@ MOONCAKE_CONFIG_PATH=/path/to/mooncake.json \
 ## 10. 提交记录
 
 ```text
+c1a780c feat(nanorouter): add prefix matcher and probe
+b202dec docs: add deployment and verification guide
 f687592 test: add native Mooncake query probe
 81df85e chore: add nanorouter prerequisite verification script
 fb5d986 feat(serving): add KV layout and kv-transfer-config contracts
@@ -342,7 +380,7 @@ fb5d986 feat(serving): add KV layout and kv-transfer-config contracts
 ## 11. 下一步
 
 1. A1：worker 注册、健康检查、断路器、inflight 和 Regular 代理。
-2. A2：`PrefixMatcher`、分批查询、`prefix_aware` 选路。
+2. A2 剩余：把 `PrefixMatcher` 接入 `prefix_aware` 选路。
 3. B0：worker 内部 API 与布局发现接线。
 4. B1：TE 注册、D Pull、Notify。
 5. B2：KV 池化 Get/Put 与调度状态。

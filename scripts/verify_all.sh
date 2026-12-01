@@ -56,4 +56,7 @@ MOONCAKE_CONFIG_PATH="$TMP_CONFIG" "$PYTHON" scripts/verify_nanorouter_prereq.py
 echo "== Native query end-to-end =="
 "$PYTHON" scripts/verify_nanorouter_native_query.py
 
+echo "== Prefix match end-to-end =="
+"$PYTHON" scripts/verify_nanorouter_prefix_match.py
+
 echo "ALL CHECKS PASSED"

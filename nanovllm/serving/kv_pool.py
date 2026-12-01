@@ -162,6 +162,7 @@ class MooncakePoolClient:
         self._ready = store is not None
         self._setup_lock = threading.Lock()
         self._registered: set[Segment] = set()
+        self._put_config: Any | None = None
 
     @property
     def config(self) -> Any:
@@ -244,6 +245,32 @@ class MooncakePoolClient:
 
             self._store = store
             self._ready = True
+            self._configure_put()
+
+    def _configure_put(self) -> None:
+        """Prefer the writer's own segment for zero-copy puts.
+
+        Without a placement hint the master may allocate some objects on a
+        segment mounted by another client. A query-only router with a TCP
+        segment cannot accept an Ascend zero-copy transfer, which surfaces as
+        ``TRANSFER_FAIL (-800)``.
+        """
+        try:
+            from mooncake.store import ReplicateConfig
+        except ImportError:
+            return
+        try:
+            config = ReplicateConfig()
+            config.replica_num = 1
+            config.prefer_alloc_in_same_node = True
+            getter = getattr(self._store, "get_hostname", None)
+            segment = getter() if callable(getter) else None
+            if segment:
+                config.preferred_segment = str(segment)
+            self._put_config = config
+            LOGGER.info("Mooncake put placement segment: %s", segment)
+        except Exception:
+            LOGGER.debug("Mooncake ReplicateConfig is unavailable", exc_info=True)
 
     def _engine(self) -> Any:
         if self._store is None:
@@ -312,7 +339,12 @@ class MooncakePoolClient:
             ptrs = [[ptr for ptr, _ in item.segments] for item in chunk]
             sizes = [[nbytes for _, nbytes in item.segments] for item in chunk]
             try:
-                statuses = store.batch_put_from_multi_buffers(keys, ptrs, sizes)
+                if self._put_config is not None:
+                    statuses = store.batch_put_from_multi_buffers(
+                        keys, ptrs, sizes, self._put_config
+                    )
+                else:
+                    statuses = store.batch_put_from_multi_buffers(keys, ptrs, sizes)
             except Exception:
                 LOGGER.warning(
                     "Mooncake batch_put_from_multi_buffers failed for %d objects",
@@ -322,10 +354,22 @@ class MooncakePoolClient:
                 continue
             if not statuses:
                 continue
+            if len(statuses) != len(chunk):
+                LOGGER.warning(
+                    "Mooncake put returned %d statuses for %d keys",
+                    len(statuses),
+                    len(chunk),
+                )
             for offset in range(min(len(chunk), len(statuses))):
                 code = _as_int(statuses[offset])
                 if code == 0 or code == OBJECT_ALREADY_EXISTS:
                     result[start + offset] = True
+                else:
+                    LOGGER.warning(
+                        "Mooncake put failed for key %s: status=%s",
+                        chunk[offset].key,
+                        statuses[offset],
+                    )
         return result
 
     def get(self, items: Sequence[GetItem]) -> list[bool]:

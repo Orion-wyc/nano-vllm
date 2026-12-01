@@ -2,7 +2,7 @@
 
 ## 1. 当前状态
 
-本次交付完成了 nanorouter 的基础契约、Mooncake 原生查询路径和验证脚本。HTTP 前端、worker 内部接口接线、TE 传输和 KV 池化仍按设计文档后续阶段实现。
+本次交付完成了设计文档中 nanorouter、worker 内部 API、TE 传输和 KV 池化的模块与引擎接驳。协议、选路、健康检查、断路器、P/D 交接和池化读写都有单元或集成测试。真实模型 + 真实 Mooncake TE 的 NPU 端到端仍待补。
 
 | 能力 | 状态 | 位置 |
 | --- | --- | --- |
@@ -13,15 +13,16 @@
 | 原生查询端到端验证 | 已实现 | `scripts/verify_nanorouter_native_query.py` |
 | PrefixMatcher、H/S 与 reason | 已实现 | `nanorouter/src/prefix/matcher.rs` |
 | 前缀匹配端到端验证 | 已实现 | `scripts/verify_nanorouter_prefix_match.py` |
+| HTTP 路由、健康检查、断路器、选路 | 已实现 | `nanorouter/src/server.rs`、`health.rs`、`breaker.rs`、`selection.rs` |
+| Regular 与 P/D 代理 | 已实现 | `nanorouter/src/proxy.rs`、`pd.rs` |
 | KV 布局契约 | 已实现 | `nanovllm/serving/layout.py` |
 | `kv-transfer-config` 解析 | 已实现 | `nanovllm/serving/kv_transfer_config.py` |
+| worker `/internal/*` 接口 | 已实现 | `nanovllm/serving/internal_api.py` |
+| TE 注册、Pull、Notify | 已实现 | `transfer_engine.py`、`kv_registry.py`、`te_worker.py` |
+| PD 交接与 fingerprint | 已实现 | `pd_handoff.py` |
+| KV 池化 Get/Put 与线程 | 已实现 | `kv_pool.py`、`kv_pool_worker.py`、`pool_coordinator.py` |
+| 引擎接驳与 worker runtime | 已实现 | `worker_runtime.py`、`engine/llm_engine.py`、`engine/block_manager.py` |
 | 部署前置检查 | 已实现 | `scripts/verify_nanorouter_prereq.py` |
-| HTTP 路由、健康检查、断路器、选路 | 未实现 | 设计文档 3.7–3.9 |
-| worker `/internal/*` 接线 | 未实现 | 设计文档 4.2 |
-| TE 传输与 Notify | 未实现 | 设计文档 4.3 |
-| KV 池化 Get/Put | 未实现 | 设计文档 4.4 |
-
-当前可运行的命令是 nanorouter 启动自检、前置检查和原生查询探针，不是完整在线服务。
 
 ## 2. 环境准备
 
@@ -249,9 +250,10 @@ cargo run --release
 最近一次运行的输出摘要：
 
 ```text
-36 passed, 11 subtests passed
+201 passed, 11 subtests passed
 All checks passed
-48 passed; 0 failed; 1 ignored
+100 passed; 0 failed; 1 ignored
+14 passed (router integration)
 prerequisite: 10 passed, 1 warned, 0 failed
 native query: hits=[True, False]
 prefix match: full hit / partial hit / state miss / no state all pass
@@ -304,9 +306,10 @@ MOONCAKE_CONFIG_PATH=/path/to/mooncake.json \
 
 | 层级 | 命令 | 结果 |
 | --- | --- | --- |
-| Python 契约 | `pytest tests/test_layout.py tests/test_kv_transfer_config.py tests/test_prefix_key_parity.py` | 36 passed |
-| Python 风格 | `ruff check ...` | 通过 |
-| Rust 单测 | `cargo test` | 48 passed，1 ignored |
+| Python 测试 | `pytest -q` | 201 passed，11 subtests |
+| Python 风格 | `ruff check <新增模块>` | 通过 |
+| Rust 单测 | `cargo test` | 100 passed，1 ignored |
+| Rust 集成 | `cargo test --test router` | 14 passed |
 | Rust 风格 | `cargo fmt --check` / `cargo clippy --all-targets` | 通过 |
 | 跨语言 key | `tests/test_prefix_key_parity.py` | 与 Rust fixture 一致 |
 | 原生查询 | `scripts/verify_nanorouter_native_query.py` | `[True, False]` |
@@ -344,6 +347,47 @@ ok True
 
 `resume_position` 始终等于 `max(0, hit_tokens - block_size)`，最后一个命中 block 留给 worker 重算。
 
+### 7.6 Router HTTP 与 P/D
+
+`nanorouter/tests/router.rs` 使用 mock worker 覆盖：
+
+- `/internal/info` 解析、布局漂移隔离。
+- 非流式代理、SSE 代理、usage 合并。
+- 断路器打开后不再派发。
+- 无健康 worker 时 `/health` 返回 degraded。
+- prefix_aware 选择。
+- Regular `/v1/completions` 的 JSON 与 SSE 输出。
+- P/D 交接透传、`no_decode_worker`。
+
+### 7.7 远端 NPU 验证
+
+通过 `npu-dev` 同步仓库和 `.venv`，使用 `.npu-bin` 中预编译的 aarch64 探针：
+
+```bash
+python3 "$NPU_DEV" run \
+  --env-file /home/developer/Ascend/cann-9.3.0/set_env.sh \
+  -- bash -lc './scripts/verify_npu_remote.sh'
+```
+
+最近一次结果：
+
+```text
+npu_available True
+device_count 2
+201 passed, 11 subtests passed
+native query: hits=[True, False]
+prefix match: all six scenarios ok
+NPU CHECKS PASSED
+```
+
+远端环境确认：
+
+- `torch 2.9.0+cpu`、`torch_npu 2.9.0.post9`。
+- Mooncake 0.3.14 wheel 的 `libmooncake_store.so` 可被 Rust `dlopen` 客户端加载。
+- Python 写入、Rust 批量查询在前缀匹配场景下一致。
+
+注意：远端验证覆盖的是 Python 测试、原生查询和前缀匹配。真实模型 + 真实 Mooncake TE 的 P/D 与池化数据面仍需单独联调。
+
 ## 8. 故障排查
 
 | 现象 | 处理 |
@@ -359,16 +403,25 @@ ok True
 
 ## 9. 已知限制
 
-- HTTP 路由、健康检查、断路器、负载均衡尚未实现，`nanorouter` 目前只做启动自检。
-- worker `/internal/info`、`/internal/generate`、`/internal/abort` 尚未接线。
-- TE 传输、Notify 和 KV 池化尚未实现。
+- 真实模型 + 真实 Mooncake TE 的 P/D 交接尚未在 NPU 上跑通；`te_worker.py` 和 `worker_runtime.py` 的路径由 FakeTE 单元测试覆盖。
+- 真实 Mooncake Store 的池化 Get/Put 尚未接真实 KV 数据做端到端；`kv_pool.py` 和 `pool_coordinator.py` 由 FakeStore 测试覆盖。
+- nanorouter 的 HTTP 与 P/D 路径使用 mock worker 测试，尚未接真实 `nanovllm` 模型进程。
 - `health_check()` 不能证明 master 可达，master 不可达时 `setup` 会重试多次；部署时必须以 master 先启动为前提。
 - tokenizer 对拍目前使用固定向量和小词表，尚未覆盖 200 条真实模型 prompt。
 - `tenant_id` 在经典客户端中不生效，多租户需要 Store-RS 或 scope 隔离。
+- 池化的 `replica_num`、`ttl_s`、`register_alignment` 尚未全部透传到 Mooncake；当前数据面只使用 `max_batch_keys` 和对齐检查。
+- `npu-dev` 同步配置排除了 `nanorouter/target`，远端使用 `.npu-bin` 中预编译的 aarch64 探针；新增 Rust 代码需要在本地重新构建并更新 `.npu-bin`。
 
 ## 10. 提交记录
 
 ```text
+c510477 test: add NPU remote verification and environment overrides
+ffe93a3 feat(serving): wire TE and KV pooling into the engine
+23d1432 feat(serving): add KV pooling data plane
+5f43434 feat(serving): add TransferEngine P/D transfer modules
+6aeee0e feat(serving): add worker internal API
+ba55bcb feat(nanorouter): add HTTP front end, health, breaker, and selection
+b4ab1fb docs: record prefix matcher verification
 c1a780c feat(nanorouter): add prefix matcher and probe
 b202dec docs: add deployment and verification guide
 f687592 test: add native Mooncake query probe
@@ -379,8 +432,8 @@ fb5d986 feat(serving): add KV layout and kv-transfer-config contracts
 
 ## 11. 下一步
 
-1. A1：worker 注册、健康检查、断路器、inflight 和 Regular 代理。
-2. A2 剩余：把 `PrefixMatcher` 接入 `prefix_aware` 选路。
-3. B0：worker 内部 API 与布局发现接线。
-4. B1：TE 注册、D Pull、Notify。
-5. B2：KV 池化 Get/Put 与调度状态。
+1. 在 NPU 上用 Qwen3.5-0.8B 跑真实 P/D：P 注册 KV，D 通过 TE Pull，确认 notify 释放。
+2. 用第二次相同前缀请求验证真实池化命中，观察 prefill token 数下降。
+3. 启动 nanorouter + 两个真实 worker，验证 Regular、P/D、前缀选路和断路器。
+4. 补真实模型 tokenizer 对拍和 200 条 prompt 的 CI 门禁。
+5. 采集前缀查询耗时、TE 字节数、Pull 等待和池化命中率指标。

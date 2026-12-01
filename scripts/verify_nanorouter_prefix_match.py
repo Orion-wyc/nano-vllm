@@ -29,12 +29,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-VENV = ROOT / ".venv"
-MASTER_BIN = VENV / "bin" / "mooncake_master"
-STORE_LIBRARY = (
-    VENV / "lib" / "python3.12" / "site-packages" / "mooncake" / "libmooncake_store.so"
+VENV = Path(os.environ.get("NANOROUTER_VENV", ROOT / ".venv"))
+MASTER_BIN = Path(
+    os.environ.get("NANOROUTER_MASTER_BIN", VENV / "bin" / "mooncake_master")
 )
-PROBE_BIN = ROOT / "nanorouter" / "target" / "debug" / "prefix_probe"
+STORE_LIBRARY = Path(
+    os.environ.get(
+        "MOONCAKE_STORE_LIBRARY",
+        VENV / "lib" / "python3.12" / "site-packages" / "mooncake" / "libmooncake_store.so",
+    )
+)
+PROBE_BIN = Path(
+    os.environ.get(
+        "NANOROUTER_PROBE_BIN",
+        ROOT / "nanorouter" / "target" / "debug" / "prefix_probe",
+    )
+)
 
 BLOCK_SIZE = 4
 LOOKAHEAD = 0
@@ -221,19 +231,21 @@ def main() -> int:
     record("venv", VENV.is_dir(), str(VENV))
     record("master_binary", MASTER_BIN.is_file(), str(MASTER_BIN))
     record("store_library", STORE_LIBRARY.is_file(), str(STORE_LIBRARY))
-    cargo = _find_cargo()
-    record("cargo", cargo is not None, cargo or "cargo not found")
-    if not all(item["ok"] for item in checks):
-        return _finish(checks, args.json)
-
-    try:
-        _build_probe(cargo)
-    except subprocess.CalledProcessError as exc:
-        record("probe_build", False, (exc.stderr or str(exc))[-800:])
-        return _finish(checks, args.json)
-    record("probe_binary", PROBE_BIN.is_file(), str(PROBE_BIN))
-    if not PROBE_BIN.is_file():
-        return _finish(checks, args.json)
+    if PROBE_BIN.is_file():
+        record("probe_binary", True, str(PROBE_BIN))
+    else:
+        cargo = _find_cargo()
+        record("cargo", cargo is not None, cargo or "cargo not found")
+        if cargo is None:
+            return _finish(checks, args.json)
+        try:
+            _build_probe(cargo)
+        except subprocess.CalledProcessError as exc:
+            record("probe_build", False, (exc.stderr or str(exc))[-800:])
+            return _finish(checks, args.json)
+        record("probe_binary", PROBE_BIN.is_file(), str(PROBE_BIN))
+        if not PROBE_BIN.is_file():
+            return _finish(checks, args.json)
 
     try:
         from mooncake.store import MooncakeDistributedStore

@@ -24,10 +24,22 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VENV = ROOT / ".venv"
-MASTER_BIN = VENV / "bin" / "mooncake_master"
-STORE_LIBRARY = VENV / "lib" / "python3.12" / "site-packages" / "mooncake" / "libmooncake_store.so"
-PROBE_BIN = ROOT / "nanorouter" / "target" / "debug" / "store_probe"
+VENV = Path(os.environ.get("NANOROUTER_VENV", ROOT / ".venv"))
+MASTER_BIN = Path(
+    os.environ.get("NANOROUTER_MASTER_BIN", VENV / "bin" / "mooncake_master")
+)
+STORE_LIBRARY = Path(
+    os.environ.get(
+        "MOONCAKE_STORE_LIBRARY",
+        VENV / "lib" / "python3.12" / "site-packages" / "mooncake" / "libmooncake_store.so",
+    )
+)
+PROBE_BIN = Path(
+    os.environ.get(
+        "NANOROUTER_PROBE_BIN",
+        ROOT / "nanorouter" / "target" / "debug" / "store_probe",
+    )
+)
 EXISTING_KEY = "nano:verify:existing"
 MISSING_KEY = "nano:verify:missing"
 
@@ -93,12 +105,17 @@ def main() -> int:
     if not all(item["ok"] for item in checks):
         return _finish(checks, args.json)
 
-    try:
-        _build_probe()
+    if PROBE_BIN.is_file():
+        record("probe_binary", True, str(PROBE_BIN))
+    else:
+        try:
+            _build_probe()
+        except subprocess.CalledProcessError as exc:
+            record("probe_build", False, (exc.stderr or str(exc))[-800:])
+            return _finish(checks, args.json)
         record("probe_binary", PROBE_BIN.is_file(), str(PROBE_BIN))
-    except subprocess.CalledProcessError as exc:
-        record("probe_build", False, (exc.stderr or str(exc))[-800:])
-        return _finish(checks, args.json)
+        if not PROBE_BIN.is_file():
+            return _finish(checks, args.json)
 
     from mooncake.store import MooncakeDistributedStore
 

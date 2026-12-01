@@ -196,3 +196,6 @@ cython_debug/
 
 # Local NPU development artifacts
 .npu-dev/
+
+# Local native probe binaries copied for npu-dev sync
+.npu-bin/

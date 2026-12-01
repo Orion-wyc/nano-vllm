@@ -11,22 +11,38 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 1
 fi
 
-echo "== Python contract tests =="
-"$PYTHON" -m pytest \
-  tests/test_layout.py \
-  tests/test_kv_transfer_config.py \
-  tests/test_prefix_key_parity.py \
-  -q
+echo "== Python tests =="
+"$PYTHON" -m pytest -q
 
 echo "== Python lint =="
-"$PYTHON" -m ruff check \
-  nanovllm/serving/layout.py \
-  nanovllm/serving/kv_transfer_config.py \
-  scripts/verify_nanorouter_prereq.py \
-  scripts/verify_nanorouter_native_query.py \
-  tests/test_layout.py \
-  tests/test_kv_transfer_config.py \
+FILES=(
+  nanovllm/serving/layout.py
+  nanovllm/serving/kv_transfer_config.py
+  nanovllm/serving/internal_api.py
+  nanovllm/serving/transfer_engine.py
+  nanovllm/serving/kv_registry.py
+  nanovllm/serving/pd_handoff.py
+  nanovllm/serving/te_worker.py
+  nanovllm/serving/kv_pool.py
+  nanovllm/serving/kv_pool_worker.py
+  nanovllm/serving/pool_coordinator.py
+  nanovllm/serving/worker_runtime.py
+  scripts/run_internal_worker.py
+  scripts/verify_nanorouter_prereq.py
+  scripts/verify_nanorouter_native_query.py
+  scripts/verify_nanorouter_prefix_match.py
+  tests/test_layout.py
+  tests/test_kv_transfer_config.py
   tests/test_prefix_key_parity.py
+  tests/test_internal_api.py
+  tests/test_transfer_engine.py
+  tests/test_pd_handoff.py
+  tests/test_kv_pool.py
+  tests/test_pool_worker.py
+  tests/test_engine_held.py
+  tests/test_worker_runtime.py
+)
+"$PYTHON" -m ruff check "${FILES[@]}"
 
 echo "== Rust format, lint, and tests =="
 (

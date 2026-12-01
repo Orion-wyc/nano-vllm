@@ -1,0 +1,24 @@
+[package]
+name = "nanorouter"
+version = "0.1.0"
+edition = "2021"
+description = "OpenAI-compatible router for nano-vllm workers with Mooncake prefix matching"
+publish = false
+
+[[bin]]
+name = "nanorouter"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+hex = "0.4"
+minijinja = { version = "2", features = ["json"] }
+mooncake_store = { git = "https://github.com/kvcache-ai/Mooncake", tag = "v0.3.14", default-features = false, features = ["dlopen"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokenizers = "0.22"
+tokio = { version = "1", features = ["full"] }

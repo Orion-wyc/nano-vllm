@@ -139,9 +139,6 @@ def _build_probe(cargo: str) -> None:
 
 
 def _run_probe(config_path: Path, case: Case) -> tuple[dict | None, str]:
-    env = os.environ.copy()
-    env["MOONCAKE_CONFIG_PATH"] = str(config_path)
-    env["MOONCAKE_STORE_LIBRARY"] = str(STORE_LIBRARY)
     command = [
         str(PROBE_BIN),
         "--tokens",
@@ -154,13 +151,16 @@ def _run_probe(config_path: Path, case: Case) -> tuple[dict | None, str]:
         str(LOOKAHEAD),
         "--batch-size",
         str(case.batch_size),
+        "--config",
+        str(config_path),
+        "--library",
+        str(STORE_LIBRARY),
     ]
     if case.has_state:
         command.append("--has-state")
     completed = subprocess.run(
         command,
         cwd=ROOT,
-        env=env,
         check=False,
         capture_output=True,
         text=True,

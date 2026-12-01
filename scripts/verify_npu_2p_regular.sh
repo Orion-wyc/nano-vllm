@@ -104,17 +104,17 @@ wait_http "http://127.0.0.1:$WORKER_A/internal/info" 300 || { tail -80 "$TMP/wor
 wait_http "http://127.0.0.1:$WORKER_B/internal/info" 300 || { tail -80 "$TMP/worker1.log"; exit 1; }
 
 echo "== start nanorouter =="
-env \
-  NANO_ROUTER_LISTEN="127.0.0.1:$ROUTER_PORT" \
-  NANO_ROUTER_MODE=regular \
-  NANO_ROUTER_MODEL="$MODEL" \
-  NANO_ROUTER_WORKERS="regular=http://127.0.0.1:$WORKER_A,regular=http://127.0.0.1:$WORKER_B" \
-  NANO_ROUTER_TOKENIZER="$MODEL" \
-  NANO_ROUTER_POLICY=round_robin \
-  NANO_ROUTER_REQUEST_TIMEOUT_MS=300000 \
-  MOONCAKE_CONFIG_PATH="$TMP/mooncake.json" \
-  MOONCAKE_STORE_LIBRARY="$ROOT/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so" \
-  "$ROUTER" > "$TMP/router.log" 2>&1 &
+"$ROUTER" \
+  --listen "127.0.0.1:$ROUTER_PORT" \
+  --mode regular \
+  --model "$MODEL" \
+  --workers "http://127.0.0.1:$WORKER_A,http://127.0.0.1:$WORKER_B" \
+  --tokenizer "$MODEL" \
+  --policy round_robin \
+  --request-timeout-ms 300000 \
+  --mooncake-config "$TMP/mooncake.json" \
+  --mooncake-library "$ROOT/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so" \
+  > "$TMP/router.log" 2>&1 &
 PIDS+=($!)
 
 wait_http "http://127.0.0.1:$ROUTER_PORT/health" 120 || { tail -80 "$TMP/router.log"; exit 1; }

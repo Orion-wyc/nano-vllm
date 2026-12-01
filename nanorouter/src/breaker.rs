@@ -45,7 +45,7 @@ impl std::fmt::Display for BreakerState {
     }
 }
 
-/// Breaker tuning, mapped from `NANO_ROUTER_CB_*`.
+/// Breaker tuning, mapped from `--cb-*` flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BreakerConfig {
     pub failures: usize,

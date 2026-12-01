@@ -17,9 +17,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use nanorouter::config::{Mode, RouterConfig, WorkerRole};
+use nanorouter::config::{ParseOutcome, RouterConfig, USAGE};
 use nanorouter::health::{self, ProbeReport};
-use nanorouter::prefix::{MooncakeKeyStore, STORE_LIBRARY_ENV};
+use nanorouter::prefix::MooncakeKeyStore;
 use nanorouter::registry::WorkerRegistry;
 use nanorouter::server::{build_router, AppState, PrefixService};
 use nanorouter::tokenizer::RouterTokenizer;
@@ -36,13 +36,25 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let config = Arc::new(RouterConfig::from_env().context("load router configuration")?);
+    let config =
+        match RouterConfig::from_args(std::env::args().skip(1)).context("parse command line")? {
+            ParseOutcome::Help => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            ParseOutcome::Config(config) => Arc::new(*config),
+        };
     let tokenizer = Arc::new(
         RouterTokenizer::load(&config.tokenizer, config.chat_template.as_deref())
             .with_context(|| format!("load tokenizer from {}", config.tokenizer.display()))?,
     );
-    let library = MooncakeKeyStore::load_library(None)
-        .with_context(|| format!("load Mooncake store library ({STORE_LIBRARY_ENV})"))?;
+    let library =
+        MooncakeKeyStore::load_library(Some(&config.mooncake_library)).with_context(|| {
+            format!(
+                "load Mooncake store library {}",
+                config.mooncake_library.display()
+            )
+        })?;
     let store =
         Arc::new(MooncakeKeyStore::connect(&config.mooncake).context("connect to Mooncake")?);
 
@@ -56,7 +68,6 @@ async fn run() -> Result<()> {
     let reports =
         health::probe_registry(&registry, &http, config.health_timeout, &config.model).await;
     print_probes(&reports);
-    warn_about_roles(&config);
     if registry.healthy_count(None) == 0 {
         eprintln!(
             "nanorouter: warning: no worker is healthy at startup; serving /health only until a probe succeeds"
@@ -149,21 +160,6 @@ fn print_summary(config: &RouterConfig, tokenizer: &RouterTokenizer, library: &s
     println!("  mooncake tenant  : {}", config.mooncake.tenant_id);
     println!("  mooncake library : {}", library.display());
     println!("  mooncake store   : connected, health_check ok");
-}
-
-fn warn_about_roles(config: &RouterConfig) {
-    let has = |role: WorkerRole| config.workers.iter().any(|worker| worker.role == role);
-    match config.mode {
-        Mode::Regular if !has(WorkerRole::Regular) => eprintln!(
-            "nanorouter: warning: regular mode needs at least one `regular=` worker; \
-             none is configured"
-        ),
-        Mode::Pd if !has(WorkerRole::Prefill) || !has(WorkerRole::Decode) => eprintln!(
-            "nanorouter: warning: pd mode needs at least one `prefill=` and one `decode=` \
-             worker; check NANO_ROUTER_WORKERS"
-        ),
-        _ => {}
-    }
 }
 
 fn print_probes(reports: &[ProbeReport]) {

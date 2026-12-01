@@ -40,7 +40,13 @@ The planned `nanorouter/` service uses Mooncake's official `mooncake_store`
 crate with the `dlopen` feature. Point it at the library shipped by the wheel:
 
 ```bash
-export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
+cd nanorouter
+cargo run --release -- \
+  --model /path/to/model \
+  --workers http://127.0.0.1:8000 \
+  --tokenizer /path/to/model \
+  --mooncake-config /path/to/mooncake.json \
+  --mooncake-library "$PWD/../.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so"
 ```
 
 When verifying through `npu-dev`, the whole repository is synced, including

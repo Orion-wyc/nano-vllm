@@ -10,7 +10,7 @@
 - 新增 worker 内部 KV 协议，nano-vllm 只作为 P/D/Regular 计算节点。
 - P/D KV 传输只走 Mooncake TransferEngine，D 实例 Pull。
 - 前缀查询只走 Mooncake 官方 Rust crate `mooncake_store`（native C API 的安全封装），无 HTTP 兜底。
-- Mooncake 连接参数只从 `MOONCAKE_CONFIG_PATH` 读取。
+- Mooncake 连接参数只从 `--mooncake-config` 读取。
 - worker 的 KV 行为通过一份 `kv-transfer-config` 传递，结构对齐参考仓库的 `MoRIIOConfig`。
 
 ---
@@ -74,39 +74,51 @@ nanorouter/
 
 **nanorouter 自身**
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `NANO_ROUTER_LISTEN` | `0.0.0.0:8080` | 监听地址 |
-| `NANO_ROUTER_MODE` | `regular` | `regular` 或 `pd` |
-| `NANO_ROUTER_MODEL` | 必填 | 对外模型名 |
-| `NANO_ROUTER_WORKERS` | 必填 | worker 列表 |
-| `NANO_ROUTER_TOKENIZER` | 必填 | `tokenizer.json` 或模型目录 |
-| `NANO_ROUTER_CHAT_TEMPLATE` | 空 | 自定义模板路径 |
-| `NANO_ROUTER_POLICY` | `prefix_aware` | `round_robin` / `least_loaded` / `prefix_aware` |
-| `NANO_ROUTER_REQUEST_TIMEOUT_MS` | `600000` | 整请求截止时间 |
-| `NANO_ROUTER_MAX_ATTEMPTS` | `3` | 单阶段最大尝试次数 |
-| `NANO_ROUTER_HEALTH_INTERVAL_MS` | `10000` | 探活周期 |
-| `NANO_ROUTER_HEALTH_TIMEOUT_MS` | `2000` | 单次探活超时 |
-| `NANO_ROUTER_CB_FAILURES` | `5` | 连续失败阈值 |
-| `NANO_ROUTER_CB_COOLDOWN_MS` | `30000` | 断路器冷却 |
-| `NANO_ROUTER_CB_HALFOPEN_MAX` | `1` | 半开并发试探 |
-| `NANO_ROUTER_PREFIX_QUERY_BATCH` | `256` | 单次 `batch_is_exist` 上限 |
-| `NANO_ROUTER_PREFIX_QUERY_CONCURRENCY` | `8` | 在途查询上限 |
+启动参数全部通过命令行传入，`-h/--help` 输出完整用法。
 
-worker 列表：
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--listen` | `0.0.0.0:8080` | 监听地址 |
+| `--mode` | `regular` | `regular` 或 `pd` |
+| `--model` | 必填 | 对外模型名 |
+| `--workers` | regular 模式必填 | regular worker URL 列表，逗号分隔 |
+| `--prefill` | pd 模式必填 | prefill worker URL 列表，逗号分隔 |
+| `--decode` | pd 模式必填 | decode worker URL 列表，逗号分隔 |
+| `--tokenizer` | 必填 | `tokenizer.json` 或模型目录 |
+| `--chat-template` | 空 | 自定义模板路径 |
+| `--policy` | `prefix_aware` | `round_robin` / `least_loaded` / `prefix_aware` |
+| `--request-timeout-ms` | `600000` | 整请求截止时间 |
+| `--max-attempts` | `3` | 单阶段最大尝试次数 |
+| `--health-interval-ms` | `10000` | 探活周期 |
+| `--health-timeout-ms` | `2000` | 单次探活超时 |
+| `--cb-failures` | `5` | 连续失败阈值 |
+| `--cb-cooldown-ms` | `30000` | 断路器冷却 |
+| `--cb-halfopen-max` | `1` | 半开并发试探 |
+| `--prefix-query-batch` | `256` | 单次 `batch_is_exist` 上限 |
+| `--prefix-query-concurrency` | `8` | 在途查询上限 |
+| `--mooncake-config` | 必填 | Mooncake JSON 配置路径 |
+| `--mooncake-library` | 必填 | `libmooncake_store.so` 路径 |
+
+worker 列表（URL 逗号分隔，不带角色前缀）：
 
 ```text
-NANO_ROUTER_WORKERS=regular=http://10.0.0.1:8000,regular=http://10.0.0.2:8000
-NANO_ROUTER_WORKERS=prefill=http://10.0.0.1:8101,decode=http://10.0.0.2:8102
+# regular
+--workers http://10.0.0.1:8000,http://10.0.0.2:8000
+
+# pd
+--mode pd --prefill http://10.0.0.1:8101 --decode http://10.0.0.2:8102
 ```
+
+角色由 flag 决定：`--workers` 注册为 regular，`--prefill` 注册为 prefill，`--decode` 注册为 decode。模式与 flag 不匹配时启动失败，例如 regular 模式传 `--prefill` 会报错。
 
 **Mooncake**
 
-只认一个变量：
+只认配置文件，路径由 `--mooncake-config` 给出：
 
-| 变量 | 说明 |
+| 参数 | 说明 |
 | --- | --- |
-| `MOONCAKE_CONFIG_PATH` | 必填，指向 `mooncake.json` |
+| `--mooncake-config` | 必填，指向 `mooncake.json` |
+| `--mooncake-library` | 必填，指向 Mooncake wheel 自带的 `libmooncake_store.so` |
 
 ```json
 {
@@ -128,13 +140,13 @@ NANO_ROUTER_WORKERS=prefill=http://10.0.0.1:8101,decode=http://10.0.0.2:8102
 - 整数字节和 `"64MB"` / `"1GB"` 字符串都接受。
 - 不采用 `global_segment_size=0`。示例值是已验证的 64 MiB / 16 MiB。
 - 动态库需在运行时可见（`LD_LIBRARY_PATH` 或构建时 rpath），不通过环境变量修改 Store 配置。
-- Rust crate 用 git tag `v0.3.14` 加 `dlopen` feature，不依赖源码树构建；运行库路径由 `MOONCAKE_STORE_LIBRARY` 指向 `.venv` 内 wheel 自带的 `libmooncake_store.so`。
+- Rust crate 用 git tag `v0.3.14` 加 `dlopen` feature，不依赖源码树构建；运行库路径由 `--mooncake-library` 指向 `.venv` 内 wheel 自带的 `libmooncake_store.so`。
 
 ### 3.3 启动流程
 
 ```text
-1. 读 Router 环境变量
-2. 读 MOONCAKE_CONFIG_PATH 并校验
+1. 解析命令行参数
+2. 读 --mooncake-config 并校验
 3. 加载 tokenizer.json 与 chat template
 4. 通过 `dlopen` 加载 `libmooncake_store.so`，创建 `MooncakeStore`，`setup()` 后执行 `health_check()`
 5. 拉取所有 worker 的 /internal/info，校验 role、model、scope、block_size、fingerprint
@@ -216,14 +228,14 @@ let hits: Vec<bool> = store.batch_is_exist(&keys)?;
 
 - `batch_is_exist` 接收 `&[&str]`，返回 `Result<Vec<bool>, StoreError>`。整体返回 `Err` 时本批全部按未命中处理，并保留此前已确认的前缀。
 - `MooncakeStore` 是 `Send + Sync`，用 `Arc` 共享；方法本身阻塞，统一放 `spawn_blocking`，用信号量限制在途数量。
-- 按 `NANO_ROUTER_PREFIX_QUERY_BATCH` 分批，失败后不再查询后续批次。
+- 按 `--prefix-query-batch` 分批，失败后不再查询后续批次。
 - `local_hostname` 取配置文件；为空时 UDP 探测本机出口 IP，回退 `127.0.0.1`。
 - 启动阶段用 `health_check()` 确认 master 可达，失败拒绝启动。
 
 构建与运行前提：
 
 - `dlopen` 后端使用 crate 内预生成的绑定，不需要 `store_c.h`、libclang 或静态链接。
-- 运行库路径由 `MOONCAKE_STORE_LIBRARY` 指定，通常在启动脚本里指向 `.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so`；也可以调用 `mooncake_store::load_library(path)`。
+- 运行库路径由 `--mooncake-library` 指定，通常在启动脚本里指向 `.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so`；也可以调用 `mooncake_store::load_library(path)`。
 - 该路径就是 Python wheel 自带的同一个库，Python worker 和 Rust Router 共用，避免两套 Mooncake 客户端版本漂移。
 - 库缺失或版本不匹配在 M0 阶段直接暴露，不等到联调。
 - 如果以后需要静态链接，可以切回默认的 `link` feature，并准备 Mooncake CMake 构建树和 `store_c.h`。
@@ -623,10 +635,10 @@ crates.io 镜像：rsproxy.cn
 mooncake_store = { git = "https://github.com/kvcache-ai/Mooncake", tag = "v0.3.14", default-features = false, features = ["dlopen"] }
 ```
 
-`dlopen` 后端使用仓库内预生成的绑定，不需要 bindgen、libclang 或 C++ 构建。运行时指定 wheel 内的库：
+`dlopen` 后端使用仓库内预生成的绑定，不需要 bindgen、libclang 或 C++ 构建。运行时通过 `--mooncake-library` 指定 wheel 内的库：
 
 ```bash
-export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
+--mooncake-library $PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
 ```
 
 也可以在代码里调用 `mooncake_store::load_library(path)`。
@@ -647,6 +659,8 @@ export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/l
 ```bash
 export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
 ```
+
+（Python worker 和 Mooncake Python 客户端使用该变量；nanorouter 用 `--mooncake-config` 传入同一文件。）
 
 经典 Store 的对象落在写入 client 的 segment 里。写入 client 退出后，对象不再可见。因此：
 
@@ -670,7 +684,7 @@ export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
 | Python 环境 | `python3 -m venv .venv` + `pip install -r requirements.txt` | torch `2.9.0+cpu`、torch_npu `2.9.0.post9` |
 | Mooncake Python 客户端 | `MooncakeDistributedStore.setup/put/get/batch_is_exist` | `setup=0`，读写与存在性查询正常 |
 | Rust crate 编译 | `mooncake_store` tag `v0.3.14`，`dlopen` feature | 编译通过，无 bindgen/libclang |
-| Rust 加载运行库 | `MOONCAKE_STORE_LIBRARY` 指向 wheel 内 `libmooncake_store.so` | `MooncakeStore::new/setup/health_check` 成功 |
+| Rust 加载运行库 | `--mooncake-library` 指向 wheel 内 `libmooncake_store.so` | `MooncakeStore::new/setup/health_check` 成功 |
 | 跨进程查询 | Python 写入并保持存活，Rust `batch_is_exist` | `hits=[true, false]`，与 Python 结果一致 |
 
 验证过程中确认了两个容易踩错的行为：
@@ -759,7 +773,7 @@ Python 侧：
 
 完成标准：
 
-- 配置缺失、`MOONCAKE_CONFIG_PATH` 非法、tokenizer 缺失时启动失败。
+- 参数缺失、`--mooncake-config` 非法、tokenizer 缺失时启动失败。
 - 同一 prompt 的 token IDs 与 Python 一致。
 - 同一 token 序列的 prefix key 与 Python 逐字节一致。
 
@@ -919,9 +933,9 @@ B2 ──> 池化联调
 | 历史兼容 | 不考虑，删除旧实现 |
 | 查询后端 | Mooncake 官方 `mooncake_store` crate 批量，无 HTTP 兜底 |
 | Store 客户端 | 经典 `mooncake_store`，git tag `v0.3.14`，`dlopen` feature |
-| 运行库路径 | `MOONCAKE_STORE_LIBRARY` 指向 `.venv` 内 wheel 的 `libmooncake_store.so` |
+| 运行库路径 | `--mooncake-library` 指向 `.venv` 内 wheel 的 `libmooncake_store.so` |
 | Python 环境 | 仓库根目录 `.venv`，依赖由 `requirements.txt` 固定 |
-| Mooncake 配置 | 只认 `MOONCAKE_CONFIG_PATH` |
+| Mooncake 配置 | 由 `--mooncake-config` 指定 |
 | worker KV 配置 | 一份 `kv-transfer-config`，结构对齐参考仓库 |
 | KV 传输 | 只走 TE，D Pull |
 | KV 布局 | 多段对象（`2×L` 平面） |

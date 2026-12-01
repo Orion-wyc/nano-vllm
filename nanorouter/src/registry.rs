@@ -1,7 +1,7 @@
 //! Worker registry: specs, inflight counters, health and circuit breakers.
 //!
-//! The registry is immutable after construction: worker specs come from
-//! `NANO_ROUTER_WORKERS` and never change at run time. Health, layout info,
+//! The registry is immutable after construction: worker specs come from the
+//! worker flags and never change at run time. Health, layout info,
 //! inflight counts and breaker state are mutated atomically.
 
 use std::collections::HashSet;

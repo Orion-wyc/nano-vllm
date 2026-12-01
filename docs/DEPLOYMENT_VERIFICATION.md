@@ -82,7 +82,7 @@ mooncake_store = { git = "https://github.com/kvcache-ai/Mooncake", tag = "v0.3.1
 
 ## 3. Mooncake 配置
 
-只使用一个环境变量：
+只使用一个环境变量（Python worker 通过它读取；nanorouter 用 `--mooncake-config` 传入同一个文件）：
 
 ```bash
 export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
@@ -116,10 +116,10 @@ export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
 | `local_buffer_size` | TE 本地缓冲区，支持 `"64MB"` |
 | `tenant_id` | 租户标识；经典 C API 不支持时用 scope 隔离 |
 
-Rust 端还需要运行库路径：
+Rust 端还需要通过 `--mooncake-library` 指定运行库路径：
 
 ```bash
-export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
+--mooncake-library $PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
 ```
 
 启动 master：
@@ -219,14 +219,13 @@ nanorouter :8080
 启动自检需要 tokenizer、worker 列表和 Mooncake 配置：
 
 ```bash
-export NANO_ROUTER_MODEL=Qwen3-0.6B
-export NANO_ROUTER_WORKERS=regular=http://127.0.0.1:8000
-export NANO_ROUTER_TOKENIZER=/path/to/Qwen3-0.6B
-export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
-export MOONCAKE_STORE_LIBRARY=$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
-
 cd nanorouter
-cargo run --release
+cargo run --release -- \
+  --model Qwen3-0.6B \
+  --workers http://127.0.0.1:8000 \
+  --tokenizer /path/to/Qwen3-0.6B \
+  --mooncake-config /path/to/mooncake.json \
+  --mooncake-library "$PWD/../.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so"
 ```
 
 启动自检会打印配置、tokenizer、Mooncake 连接结果。HTTP 监听、worker 探活和请求转发要在后续阶段完成后才可用。
@@ -264,16 +263,17 @@ ALL CHECKS PASSED
 ### 7.2 前置检查
 
 ```bash
-MOONCAKE_CONFIG_PATH=/path/to/mooncake.json \
-  .venv/bin/python scripts/verify_nanorouter_prereq.py
+.venv/bin/python scripts/verify_nanorouter_prereq.py \
+  --config /path/to/mooncake.json \
+  --library /path/to/libmooncake_store.so
 ```
 
 检查项：
 
 - Python 版本和 `.venv`
 - torch、torch_npu、mooncake 导入
-- `MOONCAKE_CONFIG_PATH` 与字段
-- `libmooncake_store.so`
+- `--config` 指向的 JSON 与字段
+- `libmooncake_store.so`（`--library` 或 site-packages 自动发现）
 - cargo/rustc
 - `mooncake_store` 依赖写法
 
@@ -438,8 +438,8 @@ data: [DONE]
 
 | 现象 | 处理 |
 | --- | --- |
-| `MOONCAKE_CONFIG_PATH is not set` | 导出配置路径 |
-| `libmooncake_store.so` 找不到 | 设置 `MOONCAKE_STORE_LIBRARY`，或安装 Mooncake wheel |
+| 提示 `missing required argument` | 按提示补全必填参数，`--help` 查看全部 |
+| `libmooncake_store.so` 找不到 | 传 `--mooncake-library`，或安装 Mooncake wheel |
 | master 连接超时 | 先启动 `mooncake_master`；client 会重试多次 |
 | CPU 节点 `torch.npu.is_available()=False` | 预期；NPU 节点加载 CANN 环境 |
 | Rust 依赖拉取失败 | 检查 `CARGO_HOME` 和 rsproxy 配置 |

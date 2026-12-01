@@ -1,8 +1,8 @@
 //! Tokenizer loading and chat-template rendering.
 //!
-//! `NANO_ROUTER_TOKENIZER` may point at a `tokenizer.json` file or at the
+//! `--tokenizer` may point at a `tokenizer.json` file or at the
 //! model directory that contains it. For chat requests the template comes
-//! from `NANO_ROUTER_CHAT_TEMPLATE` when set, otherwise from the
+//! from `--chat-template` when set, otherwise from the
 //! `chat_template` entry of `tokenizer_config.json` next to the tokenizer.
 //!
 //! Every failure is reported through [`TokenizerError`]; loading a bad path or
@@ -52,7 +52,7 @@ pub enum TokenizerError {
     TemplateCompile { origin: String, reason: String },
     #[error("failed to render chat template: {0}")]
     TemplateRender(#[from] minijinja::Error),
-    #[error("no chat template is configured (set NANO_ROUTER_CHAT_TEMPLATE or ship chat_template in tokenizer_config.json)")]
+    #[error("no chat template is configured (pass --chat-template or ship chat_template in tokenizer_config.json)")]
     NoChatTemplate,
     #[error("failed to encode text: {reason}")]
     Encode { reason: String },

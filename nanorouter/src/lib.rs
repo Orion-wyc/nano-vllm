@@ -1,6 +1,6 @@
 //! Runtime contracts and HTTP front end for nanorouter.
 //!
-//! - [`config`]: environment and Mooncake JSON configuration.
+//! - [`config`]: command-line and Mooncake JSON configuration.
 //! - [`tokenizer`]: `tokenizer.json` loading plus chat-template rendering.
 //! - [`prefix`]: Mooncake key derivation and the `mooncake_store` client
 //!   wrapper.

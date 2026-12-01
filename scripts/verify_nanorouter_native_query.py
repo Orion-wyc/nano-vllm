@@ -72,13 +72,19 @@ def _build_probe() -> None:
 
 
 def _run_probe(config_path: Path) -> dict:
-    env = os.environ.copy()
-    env["MOONCAKE_CONFIG_PATH"] = str(config_path)
-    env["MOONCAKE_STORE_LIBRARY"] = str(STORE_LIBRARY)
     completed = subprocess.run(
-        [str(PROBE_BIN), "--key", EXISTING_KEY, "--key", MISSING_KEY],
+        [
+            str(PROBE_BIN),
+            "--config",
+            str(config_path),
+            "--library",
+            str(STORE_LIBRARY),
+            "--key",
+            EXISTING_KEY,
+            "--key",
+            MISSING_KEY,
+        ],
         cwd=ROOT,
-        env=env,
         check=True,
         capture_output=True,
         text=True,

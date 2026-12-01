@@ -1,13 +1,13 @@
 //! Thin wrapper around the official `mooncake_store` crate.
 //!
 //! The crate's `dlopen` backend loads `libmooncake_store.so` at run time.
-//! Point `MOONCAKE_STORE_LIBRARY` at the shared library shipped inside the
-//! Mooncake Python wheel (or pass an explicit path to
-//! [`MooncakeKeyStore::load_library`]) before calling
+//! Callers pass the shared library path shipped inside the Mooncake Python
+//! wheel to [`MooncakeKeyStore::load_library`] before calling
 //! [`MooncakeKeyStore::connect`].
 //!
 //! Unit tests never touch the native library; the round-trip test is ignored
-//! and only runs when `MOONCAKE_CONFIG_PATH` points at a real config.
+//! and only runs when the test environment points at a real config and
+//! library.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,12 +17,9 @@ use thiserror::Error;
 
 use crate::config::MooncakeConfig;
 
-/// Environment variable holding the path to `libmooncake_store.so`.
-pub const STORE_LIBRARY_ENV: &str = "MOONCAKE_STORE_LIBRARY";
-
 #[derive(Debug, Error)]
 pub enum MooncakeStoreError {
-    #[error("Mooncake store library is not configured: set {STORE_LIBRARY_ENV} or pass an explicit path")]
+    #[error("Mooncake store library path is required: pass an explicit path")]
     MissingLibrary,
     #[error("Mooncake store library `{path}` does not exist")]
     LibraryNotFound { path: PathBuf },
@@ -48,19 +45,20 @@ impl std::fmt::Debug for MooncakeKeyStore {
 }
 
 impl MooncakeKeyStore {
-    /// Load the Mooncake shared library.
+    /// Load the Mooncake shared library from `path`.
     ///
-    /// `path` falls back to `MOONCAKE_STORE_LIBRARY`. Returns the resolved
-    /// path so the caller can log it. Call this at most once per process:
-    /// `mooncake_store` rejects a second `load_library` call.
+    /// Returns the resolved path so the caller can log it. Call this at most
+    /// once per process: `mooncake_store` rejects a second `load_library` call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MooncakeStoreError::MissingLibrary`] for an empty path,
+    /// [`MooncakeStoreError::LibraryNotFound`] when the file is absent, and
+    /// [`MooncakeStoreError::LibraryLoad`] when the dynamic loader fails.
     pub fn load_library(path: Option<&Path>) -> Result<PathBuf, MooncakeStoreError> {
         let path = match path {
             Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
-            Some(_) => return Err(MooncakeStoreError::MissingLibrary),
-            None => std::env::var_os(STORE_LIBRARY_ENV)
-                .map(PathBuf::from)
-                .filter(|path| !path.as_os_str().is_empty())
-                .ok_or(MooncakeStoreError::MissingLibrary)?,
+            _ => return Err(MooncakeStoreError::MissingLibrary),
         };
         if !path.is_file() {
             return Err(MooncakeStoreError::LibraryNotFound { path });
@@ -151,20 +149,25 @@ mod tests {
     /// Native round trip. Run explicitly with:
     ///
     /// ```bash
-    /// export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
-    /// export MOONCAKE_STORE_LIBRARY=.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
+    /// export NANOROUTER_TEST_MOONCAKE_CONFIG=/path/to/mooncake.json
+    /// export NANOROUTER_TEST_MOONCAKE_LIBRARY=.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so
     /// cargo test -- --ignored
     /// ```
     #[test]
     #[ignore = "requires libmooncake_store.so and a running Mooncake master"]
     fn native_batch_is_exist_round_trip() {
-        let Ok(config_path) = std::env::var("MOONCAKE_CONFIG_PATH") else {
-            eprintln!("skipping: MOONCAKE_CONFIG_PATH is not set");
+        let Ok(config_path) = std::env::var("NANOROUTER_TEST_MOONCAKE_CONFIG") else {
+            eprintln!("skipping: NANOROUTER_TEST_MOONCAKE_CONFIG is not set");
             return;
         };
-        let config =
-            MooncakeConfig::from_file(Path::new(&config_path)).expect("valid MOONCAKE_CONFIG_PATH");
-        MooncakeKeyStore::load_library(None).expect("load libmooncake_store.so");
+        let Ok(library_path) = std::env::var("NANOROUTER_TEST_MOONCAKE_LIBRARY") else {
+            eprintln!("skipping: NANOROUTER_TEST_MOONCAKE_LIBRARY is not set");
+            return;
+        };
+        let config = MooncakeConfig::from_file(Path::new(&config_path))
+            .expect("valid NANOROUTER_TEST_MOONCAKE_CONFIG");
+        MooncakeKeyStore::load_library(Some(Path::new(&library_path)))
+            .expect("load libmooncake_store.so");
         let store = MooncakeKeyStore::connect(&config).expect("connect to Mooncake master");
         let hits = store
             .batch_is_exist(&["nano:test:v1:missing".to_string()])

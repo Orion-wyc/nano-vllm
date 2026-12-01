@@ -13,11 +13,8 @@
 //! ```text
 //! prefix_probe --tokens 1,2,3,4 --scope demo --block-size 4 [--lookahead 0]
 //!              [--has-state] [--batch-size 256]
-//!              [--config mooncake.json] [--library libmooncake_store.so]
+//!              --config mooncake.json --library libmooncake_store.so
 //! ```
-//!
-//! `MOONCAKE_CONFIG_PATH` and `MOONCAKE_STORE_LIBRARY` are used when the
-//! matching flags are absent.
 
 use std::env;
 use std::path::PathBuf;
@@ -25,7 +22,7 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use nanorouter::config::MooncakeConfig;
-use nanorouter::prefix::{MooncakeKeyStore, PrefixKeyBuilder, PrefixMatcher, STORE_LIBRARY_ENV};
+use nanorouter::prefix::{MooncakeKeyStore, PrefixKeyBuilder, PrefixMatcher};
 
 const DEFAULT_BATCH_SIZE: usize = 256;
 
@@ -55,15 +52,13 @@ fn run() -> Result<()> {
         return Ok(());
     };
 
-    let config_path = args
-        .config_path
-        .or_else(|| env::var_os("MOONCAKE_CONFIG_PATH").map(PathBuf::from))
-        .context("MOONCAKE_CONFIG_PATH or --config is required")?;
+    let config_path = args.config_path.context("--config is required")?;
     let config = MooncakeConfig::from_file(&config_path)
         .with_context(|| format!("parse {}", config_path.display()))?;
 
-    let _library = MooncakeKeyStore::load_library(args.library_path.as_deref())
-        .with_context(|| format!("load Mooncake store library ({STORE_LIBRARY_ENV})"))?;
+    let library_path = args.library_path.context("--library is required")?;
+    let _library = MooncakeKeyStore::load_library(Some(&library_path))
+        .with_context(|| format!("load Mooncake store library {}", library_path.display()))?;
     let store = MooncakeKeyStore::connect(&config).context("connect to Mooncake")?;
 
     // Fail loudly if the query path is unusable; the matcher would otherwise
@@ -202,7 +197,7 @@ fn print_usage() {
     println!("  --lookahead <n>    trailing tokens reserved by the worker (default 0)");
     println!("  --has-state        require a state key at every block boundary");
     println!("  --batch-size <n>   keys per batch_is_exist call (default {DEFAULT_BATCH_SIZE})");
-    println!("  --config <path>    Mooncake JSON config (default: $MOONCAKE_CONFIG_PATH)");
-    println!("  --library <path>   libmooncake_store.so (default: $MOONCAKE_STORE_LIBRARY)");
+    println!("  --config <path>    Mooncake JSON config (required)");
+    println!("  --library <path>   libmooncake_store.so (required)");
     println!("  -h, --help         print this help");
 }

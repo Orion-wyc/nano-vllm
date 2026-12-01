@@ -2,11 +2,11 @@
 //!
 //! Two sources are involved:
 //!
-//! - `NANO_ROUTER_*` environment variables describe the router itself.
-//! - `MOONCAKE_CONFIG_PATH` points at a JSON document shared with the workers.
+//! - command-line flags describe the router itself and the Mooncake library;
+//! - `--mooncake-config` points at a JSON document shared with the workers.
 //!
-//! Both are validated eagerly: a missing variable, an unparseable value, or a
-//! bad Mooncake field aborts startup with an error that names the culprit.
+//! Both are validated eagerly: a missing flag, an unparseable value, or a bad
+//! Mooncake field aborts startup with an error that names the culprit.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -17,33 +17,77 @@ use std::time::Duration;
 use serde_json::Value;
 use thiserror::Error;
 
-pub const ENV_LISTEN: &str = "NANO_ROUTER_LISTEN";
-pub const ENV_MODE: &str = "NANO_ROUTER_MODE";
-pub const ENV_MODEL: &str = "NANO_ROUTER_MODEL";
-pub const ENV_WORKERS: &str = "NANO_ROUTER_WORKERS";
-pub const ENV_TOKENIZER: &str = "NANO_ROUTER_TOKENIZER";
-pub const ENV_CHAT_TEMPLATE: &str = "NANO_ROUTER_CHAT_TEMPLATE";
-pub const ENV_POLICY: &str = "NANO_ROUTER_POLICY";
-pub const ENV_REQUEST_TIMEOUT_MS: &str = "NANO_ROUTER_REQUEST_TIMEOUT_MS";
-pub const ENV_MAX_ATTEMPTS: &str = "NANO_ROUTER_MAX_ATTEMPTS";
-pub const ENV_HEALTH_INTERVAL_MS: &str = "NANO_ROUTER_HEALTH_INTERVAL_MS";
-pub const ENV_HEALTH_TIMEOUT_MS: &str = "NANO_ROUTER_HEALTH_TIMEOUT_MS";
-pub const ENV_CB_FAILURES: &str = "NANO_ROUTER_CB_FAILURES";
-pub const ENV_CB_COOLDOWN_MS: &str = "NANO_ROUTER_CB_COOLDOWN_MS";
-pub const ENV_CB_HALFOPEN_MAX: &str = "NANO_ROUTER_CB_HALFOPEN_MAX";
-pub const ENV_PREFIX_QUERY_BATCH: &str = "NANO_ROUTER_PREFIX_QUERY_BATCH";
-pub const ENV_PREFIX_QUERY_CONCURRENCY: &str = "NANO_ROUTER_PREFIX_QUERY_CONCURRENCY";
-pub const ENV_MOONCAKE_CONFIG: &str = "MOONCAKE_CONFIG_PATH";
+pub const ARG_LISTEN: &str = "--listen";
+pub const ARG_MODE: &str = "--mode";
+pub const ARG_MODEL: &str = "--model";
+pub const ARG_WORKERS: &str = "--workers";
+pub const ARG_PREFILL: &str = "--prefill";
+pub const ARG_DECODE: &str = "--decode";
+pub const ARG_TOKENIZER: &str = "--tokenizer";
+pub const ARG_CHAT_TEMPLATE: &str = "--chat-template";
+pub const ARG_POLICY: &str = "--policy";
+pub const ARG_REQUEST_TIMEOUT_MS: &str = "--request-timeout-ms";
+pub const ARG_MAX_ATTEMPTS: &str = "--max-attempts";
+pub const ARG_HEALTH_INTERVAL_MS: &str = "--health-interval-ms";
+pub const ARG_HEALTH_TIMEOUT_MS: &str = "--health-timeout-ms";
+pub const ARG_CB_FAILURES: &str = "--cb-failures";
+pub const ARG_CB_COOLDOWN_MS: &str = "--cb-cooldown-ms";
+pub const ARG_CB_HALFOPEN_MAX: &str = "--cb-halfopen-max";
+pub const ARG_PREFIX_QUERY_BATCH: &str = "--prefix-query-batch";
+pub const ARG_PREFIX_QUERY_CONCURRENCY: &str = "--prefix-query-concurrency";
+pub const ARG_MOONCAKE_CONFIG: &str = "--mooncake-config";
+pub const ARG_MOONCAKE_LIBRARY: &str = "--mooncake-library";
 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 pub const DEFAULT_TENANT: &str = "default";
 
+/// Help text printed for `-h` and `--help`.
+pub const USAGE: &str = "\
+Usage: nanorouter [OPTIONS]
+
+Options:
+  --listen <ADDR>                 listen address (default 0.0.0.0:8080)
+  --mode <regular|pd>             serving mode (default regular)
+  --model <NAME>                  public model name (required)
+  --workers <url,...>             regular worker URLs; only with --mode regular (required)
+  --prefill <url,...>             prefill worker URLs; only with --mode pd (required in pd)
+  --decode <url,...>              decode worker URLs; only with --mode pd (required in pd)
+  --tokenizer <PATH>              tokenizer.json or model directory (required)
+  --chat-template <PATH>          custom chat template
+  --policy <POLICY>               round_robin|least_loaded|prefix_aware (default prefix_aware)
+  --request-timeout-ms <MS>       whole-request deadline (default 600000)
+  --max-attempts <N>              attempts per stage (default 3)
+  --health-interval-ms <MS>       probe interval (default 10000)
+  --health-timeout-ms <MS>        probe timeout (default 2000)
+  --cb-failures <N>               consecutive failures before open (default 5)
+  --cb-cooldown-ms <MS>           breaker cooldown (default 30000)
+  --cb-halfopen-max <N>           half-open probes (default 1)
+  --prefix-query-batch <N>        keys per batch_is_exist (default 256)
+  --prefix-query-concurrency <N>  in-flight prefix queries (default 8)
+  --mooncake-config <PATH>        Mooncake JSON config (required)
+  --mooncake-library <PATH>       libmooncake_store.so (required)
+  -h, --help                      print this help
+";
+
+/// Outcome of parsing the command line.
+#[derive(Debug)]
+pub enum ParseOutcome {
+    /// Configuration to start the router with.
+    Config(Box<RouterConfig>),
+    /// `--help` was requested; print [`USAGE`] and exit successfully.
+    Help,
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("missing required environment variable `{var}`")]
-    MissingEnv { var: &'static str },
-    #[error("invalid value for `{var}`: {reason}")]
-    InvalidEnv { var: &'static str, reason: String },
+    #[error("missing required argument `{arg}`")]
+    MissingArg { arg: &'static str },
+    #[error("argument `{arg}` requires a value")]
+    MissingValue { arg: &'static str },
+    #[error("unknown argument `{arg}` (try --help)")]
+    UnknownArg { arg: String },
+    #[error("invalid value for `{arg}`: {reason}")]
+    InvalidArg { arg: &'static str, reason: String },
     #[error("cannot read Mooncake config `{path}`: {source}")]
     MooncakeFile {
         path: PathBuf,
@@ -184,7 +228,7 @@ impl fmt::Display for WorkerSpec {
     }
 }
 
-/// Mooncake connection settings, read from `MOONCAKE_CONFIG_PATH`.
+/// Mooncake connection settings, read from the file passed to `--mooncake-config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MooncakeConfig {
     pub local_hostname: String,
@@ -273,56 +317,136 @@ pub struct RouterConfig {
     pub prefix_query_batch: usize,
     pub prefix_query_concurrency: usize,
     pub mooncake: MooncakeConfig,
+    pub mooncake_library: PathBuf,
 }
 
 impl RouterConfig {
-    /// Read the process environment.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|key| std::env::var(key).ok())
-    }
-
-    fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    /// Parse command-line arguments into a router configuration.
+    ///
+    /// Both `--flag value` and `--flag=value` are accepted. Repeated scalar
+    /// flags follow last-one-wins; `-h` and `--help` return
+    /// [`ParseOutcome::Help`] so the caller can print [`USAGE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when a required flag is absent, a flag has no
+    /// value, a value cannot be parsed, or the Mooncake JSON cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use nanorouter::config::{ParseOutcome, RouterConfig};
+    ///
+    /// match RouterConfig::from_args(["--model", "m", "--workers", "http://w:1"])? {
+    ///     ParseOutcome::Config(_config) => {}
+    ///     ParseOutcome::Help => {}
+    /// }
+    /// # Ok::<(), nanorouter::config::ConfigError>(())
+    /// ```
+    pub fn from_args<I, S>(args: I) -> Result<ParseOutcome, ConfigError>
     where
-        F: Fn(&str) -> Option<String>,
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
     {
-        let listen = parse_listen(&lookup)?;
-        let mode = env_enum(&lookup, ENV_MODE, Mode::Regular)?;
-        let model = required(&lookup, ENV_MODEL)?;
-        let workers_raw = required(&lookup, ENV_WORKERS)?;
-        let workers = parse_workers(&workers_raw).map_err(|reason| ConfigError::InvalidEnv {
-            var: ENV_WORKERS,
-            reason,
-        })?;
-        let tokenizer = PathBuf::from(required(&lookup, ENV_TOKENIZER)?);
-        let chat_template = optional(&lookup, ENV_CHAT_TEMPLATE).map(PathBuf::from);
-        let policy = env_enum(&lookup, ENV_POLICY, Policy::PrefixAware)?;
+        let mut args = RawArgs::new(args);
+        let mut listen = None;
+        let mut mode = None;
+        let mut model = None;
+        let mut workers = None;
+        let mut prefill = None;
+        let mut decode = None;
+        let mut tokenizer = None;
+        let mut chat_template = None;
+        let mut policy = None;
+        let mut request_timeout = None;
+        let mut max_attempts = None;
+        let mut health_interval = None;
+        let mut health_timeout = None;
+        let mut cb_failures = None;
+        let mut cb_cooldown = None;
+        let mut cb_halfopen_max = None;
+        let mut prefix_query_batch = None;
+        let mut prefix_query_concurrency = None;
+        let mut mooncake_config = None;
+        let mut mooncake_library = None;
+
+        while let Some(argument) = args.next_arg() {
+            if argument == "-h" || argument == "--help" {
+                return Ok(ParseOutcome::Help);
+            }
+            let (flag, inline) = split_flag(&argument);
+            let mut value = |arg: &'static str| args.value(arg, inline.clone());
+            match flag {
+                ARG_LISTEN => listen = Some(value(ARG_LISTEN)?),
+                ARG_MODE => mode = Some(value(ARG_MODE)?),
+                ARG_MODEL => model = Some(value(ARG_MODEL)?),
+                ARG_WORKERS => workers = Some(value(ARG_WORKERS)?),
+                ARG_PREFILL => prefill = Some(value(ARG_PREFILL)?),
+                ARG_DECODE => decode = Some(value(ARG_DECODE)?),
+                ARG_TOKENIZER => tokenizer = Some(value(ARG_TOKENIZER)?),
+                ARG_CHAT_TEMPLATE => chat_template = Some(value(ARG_CHAT_TEMPLATE)?),
+                ARG_POLICY => policy = Some(value(ARG_POLICY)?),
+                ARG_REQUEST_TIMEOUT_MS => request_timeout = Some(value(ARG_REQUEST_TIMEOUT_MS)?),
+                ARG_MAX_ATTEMPTS => max_attempts = Some(value(ARG_MAX_ATTEMPTS)?),
+                ARG_HEALTH_INTERVAL_MS => health_interval = Some(value(ARG_HEALTH_INTERVAL_MS)?),
+                ARG_HEALTH_TIMEOUT_MS => health_timeout = Some(value(ARG_HEALTH_TIMEOUT_MS)?),
+                ARG_CB_FAILURES => cb_failures = Some(value(ARG_CB_FAILURES)?),
+                ARG_CB_COOLDOWN_MS => cb_cooldown = Some(value(ARG_CB_COOLDOWN_MS)?),
+                ARG_CB_HALFOPEN_MAX => cb_halfopen_max = Some(value(ARG_CB_HALFOPEN_MAX)?),
+                ARG_PREFIX_QUERY_BATCH => prefix_query_batch = Some(value(ARG_PREFIX_QUERY_BATCH)?),
+                ARG_PREFIX_QUERY_CONCURRENCY => {
+                    prefix_query_concurrency = Some(value(ARG_PREFIX_QUERY_CONCURRENCY)?)
+                }
+                ARG_MOONCAKE_CONFIG => mooncake_config = Some(value(ARG_MOONCAKE_CONFIG)?),
+                ARG_MOONCAKE_LIBRARY => mooncake_library = Some(value(ARG_MOONCAKE_LIBRARY)?),
+                other => {
+                    return Err(ConfigError::UnknownArg {
+                        arg: other.to_string(),
+                    })
+                }
+            }
+        }
+
+        let listen = parse_listen(listen)?;
+        let mode = enum_value(mode, ARG_MODE, Mode::Regular)?;
+        let model = required(model, ARG_MODEL)?;
+        let workers = worker_specs(
+            mode,
+            url_list(workers, ARG_WORKERS)?,
+            url_list(prefill, ARG_PREFILL)?,
+            url_list(decode, ARG_DECODE)?,
+        )?;
+        let tokenizer = PathBuf::from(required(tokenizer, ARG_TOKENIZER)?);
+        let chat_template = optional(chat_template).map(PathBuf::from);
+        let policy = enum_value(policy, ARG_POLICY, Policy::PrefixAware)?;
 
         let request_timeout =
-            Duration::from_millis(env_number(&lookup, ENV_REQUEST_TIMEOUT_MS, 600_000)?);
-        let max_attempts = positive(env_number(&lookup, ENV_MAX_ATTEMPTS, 3)?, ENV_MAX_ATTEMPTS)?;
+            Duration::from_millis(number(request_timeout, ARG_REQUEST_TIMEOUT_MS, 600_000)?);
+        let max_attempts = positive(number(max_attempts, ARG_MAX_ATTEMPTS, 3)?, ARG_MAX_ATTEMPTS)?;
         let health_interval =
-            Duration::from_millis(env_number(&lookup, ENV_HEALTH_INTERVAL_MS, 10_000)?);
+            Duration::from_millis(number(health_interval, ARG_HEALTH_INTERVAL_MS, 10_000)?);
         let health_timeout =
-            Duration::from_millis(env_number(&lookup, ENV_HEALTH_TIMEOUT_MS, 2_000)?);
-        let cb_failures = positive(env_number(&lookup, ENV_CB_FAILURES, 5)?, ENV_CB_FAILURES)?;
-        let cb_cooldown = Duration::from_millis(env_number(&lookup, ENV_CB_COOLDOWN_MS, 30_000)?);
+            Duration::from_millis(number(health_timeout, ARG_HEALTH_TIMEOUT_MS, 2_000)?);
+        let cb_failures = positive(number(cb_failures, ARG_CB_FAILURES, 5)?, ARG_CB_FAILURES)?;
+        let cb_cooldown = Duration::from_millis(number(cb_cooldown, ARG_CB_COOLDOWN_MS, 30_000)?);
         let cb_halfopen_max = positive(
-            env_number(&lookup, ENV_CB_HALFOPEN_MAX, 1)?,
-            ENV_CB_HALFOPEN_MAX,
+            number(cb_halfopen_max, ARG_CB_HALFOPEN_MAX, 1)?,
+            ARG_CB_HALFOPEN_MAX,
         )?;
         let prefix_query_batch = positive(
-            env_number(&lookup, ENV_PREFIX_QUERY_BATCH, 256)?,
-            ENV_PREFIX_QUERY_BATCH,
+            number(prefix_query_batch, ARG_PREFIX_QUERY_BATCH, 256)?,
+            ARG_PREFIX_QUERY_BATCH,
         )?;
         let prefix_query_concurrency = positive(
-            env_number(&lookup, ENV_PREFIX_QUERY_CONCURRENCY, 8)?,
-            ENV_PREFIX_QUERY_CONCURRENCY,
+            number(prefix_query_concurrency, ARG_PREFIX_QUERY_CONCURRENCY, 8)?,
+            ARG_PREFIX_QUERY_CONCURRENCY,
         )?;
 
-        let mooncake_path = required(&lookup, ENV_MOONCAKE_CONFIG)?;
-        let mooncake = MooncakeConfig::from_file(Path::new(&mooncake_path))?;
+        let mooncake_path = PathBuf::from(required(mooncake_config, ARG_MOONCAKE_CONFIG)?);
+        let mooncake_library = PathBuf::from(required(mooncake_library, ARG_MOONCAKE_LIBRARY)?);
+        let mooncake = MooncakeConfig::from_file(&mooncake_path)?;
 
-        Ok(RouterConfig {
+        Ok(ParseOutcome::Config(Box::new(RouterConfig {
             listen,
             mode,
             model,
@@ -340,41 +464,125 @@ impl RouterConfig {
             prefix_query_batch,
             prefix_query_concurrency,
             mooncake,
-        })
+            mooncake_library,
+        })))
     }
 }
 
-/// Parse `role=url[,role=url...]`.
+/// Iterator over the process arguments with inline `--flag=value` support.
+struct RawArgs {
+    items: std::vec::IntoIter<String>,
+}
+
+impl RawArgs {
+    fn new<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let items = args
+            .into_iter()
+            .map(|argument| argument.as_ref().to_string())
+            .collect::<Vec<_>>();
+        Self {
+            items: items.into_iter(),
+        }
+    }
+
+    fn next_arg(&mut self) -> Option<String> {
+        self.items.next()
+    }
+
+    fn value(&mut self, arg: &'static str, inline: Option<String>) -> Result<String, ConfigError> {
+        match inline {
+            Some(value) => Ok(value),
+            None => self.items.next().ok_or(ConfigError::MissingValue { arg }),
+        }
+    }
+}
+
+/// Split `--flag=value` into the flag and its inline value.
+fn split_flag(argument: &str) -> (&str, Option<String>) {
+    if argument.starts_with("--") {
+        if let Some((flag, value)) = argument.split_once('=') {
+            return (flag, Some(value.to_string()));
+        }
+    }
+    (argument, None)
+}
+
+/// Parse a comma-separated URL list.
 ///
-/// Empty entries (including a trailing comma) are ignored. Everything else
-/// must name a known role and a non-empty URL.
-pub fn parse_workers(raw: &str) -> Result<Vec<WorkerSpec>, String> {
-    let mut workers = Vec::new();
-    for entry in raw.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let (role, url) = entry
-            .split_once('=')
-            .ok_or_else(|| format!("entry `{entry}` must be `role=url`"))?;
-        let role = role
-            .trim()
-            .parse::<WorkerRole>()
-            .map_err(|reason| format!("entry `{entry}`: {reason}"))?;
-        let url = url.trim();
-        if url.is_empty() {
-            return Err(format!("entry `{entry}` has an empty URL"));
-        }
-        workers.push(WorkerSpec {
-            role,
-            url: url.to_string(),
-        });
+/// Empty entries (including a trailing comma) are ignored. A list that ends
+/// up empty is an error.
+fn parse_urls(raw: &str) -> Result<Vec<String>, String> {
+    let urls: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .collect();
+    if urls.is_empty() {
+        return Err("worker list is empty (expected comma-separated URLs)".to_string());
     }
-    if workers.is_empty() {
-        return Err("worker list is empty (expected `role=url` entries)".to_string());
+    Ok(urls)
+}
+
+/// Turn the raw URL flags into worker specs for the selected mode.
+///
+/// Regular mode accepts only `--workers`; P/D mode accepts only `--prefill`
+/// and `--decode`. Flags that do not belong to the mode are rejected so a
+/// misplaced worker list cannot be silently ignored.
+fn worker_specs(
+    mode: Mode,
+    workers: Option<Vec<String>>,
+    prefill: Option<Vec<String>>,
+    decode: Option<Vec<String>>,
+) -> Result<Vec<WorkerSpec>, ConfigError> {
+    match mode {
+        Mode::Regular => {
+            if prefill.is_some() {
+                return Err(mode_mismatch(ARG_PREFILL, mode));
+            }
+            if decode.is_some() {
+                return Err(mode_mismatch(ARG_DECODE, mode));
+            }
+            let urls = workers.ok_or(ConfigError::MissingArg { arg: ARG_WORKERS })?;
+            Ok(urls
+                .into_iter()
+                .map(|url| WorkerSpec {
+                    role: WorkerRole::Regular,
+                    url,
+                })
+                .collect())
+        }
+        Mode::Pd => {
+            if workers.is_some() {
+                return Err(mode_mismatch(ARG_WORKERS, mode));
+            }
+            let prefill = prefill.ok_or(ConfigError::MissingArg { arg: ARG_PREFILL })?;
+            let decode = decode.ok_or(ConfigError::MissingArg { arg: ARG_DECODE })?;
+            Ok(prefill
+                .into_iter()
+                .map(|url| WorkerSpec {
+                    role: WorkerRole::Prefill,
+                    url,
+                })
+                .chain(decode.into_iter().map(|url| WorkerSpec {
+                    role: WorkerRole::Decode,
+                    url,
+                }))
+                .collect())
+        }
     }
-    Ok(workers)
+}
+
+fn mode_mismatch(arg: &'static str, mode: Mode) -> ConfigError {
+    let reason = match mode {
+        Mode::Regular => "only valid with `--mode pd`".to_string(),
+        Mode::Pd => "only valid with `--mode regular`".to_string(),
+    };
+    ConfigError::InvalidArg { arg, reason }
 }
 
 /// Parse a byte count: either a JSON integer or a string such as `"64MB"`.
@@ -442,66 +650,64 @@ fn parse_size_str(raw: &str) -> Result<u64, String> {
     Ok(bytes as u64)
 }
 
-fn required<F>(lookup: &F, var: &'static str) -> Result<String, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    optional(lookup, var).ok_or(ConfigError::MissingEnv { var })
+fn required(value: Option<String>, arg: &'static str) -> Result<String, ConfigError> {
+    optional(value).ok_or(ConfigError::MissingArg { arg })
 }
 
-fn optional<F>(lookup: &F, var: &str) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    lookup(var)
+fn optional(value: Option<String>) -> Option<String> {
+    value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
 
-fn env_number<F, T>(lookup: &F, var: &'static str, default: T) -> Result<T, ConfigError>
+fn url_list(value: Option<String>, arg: &'static str) -> Result<Option<Vec<String>>, ConfigError> {
+    match optional(value) {
+        None => Ok(None),
+        Some(raw) => parse_urls(&raw)
+            .map(Some)
+            .map_err(|reason| ConfigError::InvalidArg { arg, reason }),
+    }
+}
+
+fn number<T>(value: Option<String>, arg: &'static str, default: T) -> Result<T, ConfigError>
 where
-    F: Fn(&str) -> Option<String>,
     T: FromStr,
     T::Err: fmt::Display,
 {
-    match optional(lookup, var) {
+    match optional(value) {
         None => Ok(default),
-        Some(raw) => raw.parse::<T>().map_err(|error| ConfigError::InvalidEnv {
-            var,
+        Some(raw) => raw.parse::<T>().map_err(|error| ConfigError::InvalidArg {
+            arg,
             reason: format!("expected a number, found `{raw}` ({error})"),
         }),
     }
 }
 
-fn env_enum<F, T>(lookup: &F, var: &'static str, default: T) -> Result<T, ConfigError>
+fn enum_value<T>(value: Option<String>, arg: &'static str, default: T) -> Result<T, ConfigError>
 where
-    F: Fn(&str) -> Option<String>,
     T: FromStr<Err = String>,
 {
-    match optional(lookup, var) {
+    match optional(value) {
         None => Ok(default),
         Some(raw) => raw
             .parse::<T>()
-            .map_err(|reason| ConfigError::InvalidEnv { var, reason }),
+            .map_err(|reason| ConfigError::InvalidArg { arg, reason }),
     }
 }
 
-fn parse_listen<F>(lookup: &F) -> Result<SocketAddr, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let raw = optional(lookup, ENV_LISTEN).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+fn parse_listen(value: Option<String>) -> Result<SocketAddr, ConfigError> {
+    let raw = optional(value).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
     raw.parse::<SocketAddr>()
-        .map_err(|error| ConfigError::InvalidEnv {
-            var: ENV_LISTEN,
+        .map_err(|error| ConfigError::InvalidArg {
+            arg: ARG_LISTEN,
             reason: format!("expected `host:port`, found `{raw}` ({error})"),
         })
 }
 
-fn positive(value: usize, var: &'static str) -> Result<usize, ConfigError> {
+fn positive(value: usize, arg: &'static str) -> Result<usize, ConfigError> {
     if value == 0 {
-        return Err(ConfigError::InvalidEnv {
-            var,
+        return Err(ConfigError::InvalidArg {
+            arg,
             reason: "must be at least 1".to_string(),
         });
     }
@@ -571,7 +777,6 @@ fn json_kind(value: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use serde_json::json;
@@ -601,87 +806,123 @@ mod tests {
         "tenant_id": "default"
     }"#;
 
-    fn base_env() -> HashMap<String, String> {
+    const BASE_LIBRARY: &str = "/opt/mooncake/libmooncake_store.so";
+
+    fn base_args() -> Vec<String> {
         let path = write_mooncake_config(VALID_MOONCAKE);
-        HashMap::from([
-            (ENV_MODEL.to_string(), "qwen3-0.6b".to_string()),
-            (
-                ENV_WORKERS.to_string(),
-                "regular=http://127.0.0.1:8000".to_string(),
-            ),
-            (
-                ENV_TOKENIZER.to_string(),
-                "/models/qwen3/tokenizer.json".to_string(),
-            ),
-            (ENV_MOONCAKE_CONFIG.to_string(), path.display().to_string()),
-        ])
+        vec![
+            ARG_MODEL.to_string(),
+            "qwen3-0.6b".to_string(),
+            ARG_WORKERS.to_string(),
+            "http://127.0.0.1:8000".to_string(),
+            ARG_TOKENIZER.to_string(),
+            "/models/qwen3/tokenizer.json".to_string(),
+            ARG_MOONCAKE_CONFIG.to_string(),
+            path.display().to_string(),
+            ARG_MOONCAKE_LIBRARY.to_string(),
+            BASE_LIBRARY.to_string(),
+        ]
     }
 
-    fn with_env(overrides: &[(&str, &str)]) -> HashMap<String, String> {
-        let mut env = base_env();
-        for (key, value) in overrides {
-            env.insert((*key).to_string(), (*value).to_string());
+    fn pd_args() -> Vec<String> {
+        let path = write_mooncake_config(VALID_MOONCAKE);
+        vec![
+            ARG_MODE.to_string(),
+            "pd".to_string(),
+            ARG_MODEL.to_string(),
+            "qwen3-0.6b".to_string(),
+            ARG_PREFILL.to_string(),
+            "http://127.0.0.1:8101,http://127.0.0.1:8102".to_string(),
+            ARG_DECODE.to_string(),
+            "http://127.0.0.1:8201".to_string(),
+            ARG_TOKENIZER.to_string(),
+            "/models/qwen3/tokenizer.json".to_string(),
+            ARG_MOONCAKE_CONFIG.to_string(),
+            path.display().to_string(),
+            ARG_MOONCAKE_LIBRARY.to_string(),
+            BASE_LIBRARY.to_string(),
+        ]
+    }
+
+    fn remove_flag(args: &mut Vec<String>, flag: &str) {
+        if let Some(index) = args.iter().position(|arg| arg == flag) {
+            args.drain(index..=index + 1);
         }
-        env
     }
 
-    fn config_from(env: &HashMap<String, String>) -> Result<RouterConfig, ConfigError> {
-        RouterConfig::from_lookup(|key| env.get(key).cloned())
+    fn with_args(overrides: &[(&str, &str)]) -> Vec<String> {
+        let mut args = base_args();
+        for (flag, value) in overrides {
+            args.push((*flag).to_string());
+            args.push((*value).to_string());
+        }
+        args
     }
 
-    fn missing_var(env: &HashMap<String, String>) -> String {
-        match config_from(env) {
-            Err(ConfigError::MissingEnv { var }) => var.to_string(),
-            other => panic!("expected MissingEnv, got {other:?}"),
+    fn config_from(args: &[String]) -> Result<RouterConfig, ConfigError> {
+        match RouterConfig::from_args(args)? {
+            ParseOutcome::Config(config) => Ok(*config),
+            ParseOutcome::Help => panic!("expected a configuration, got --help"),
+        }
+    }
+
+    fn missing_arg(args: &[String]) -> String {
+        match config_from(args) {
+            Err(ConfigError::MissingArg { arg }) => arg.to_string(),
+            other => panic!("expected MissingArg, got {other:?}"),
         }
     }
 
     #[test]
-    fn missing_required_vars_are_reported_in_order() {
-        let mut env = HashMap::new();
-        assert_eq!(missing_var(&env), ENV_MODEL);
+    fn missing_required_args_are_reported_in_order() {
+        let mut args: Vec<String> = Vec::new();
+        assert_eq!(missing_arg(&args), ARG_MODEL);
 
-        env.insert(ENV_MODEL.to_string(), "m".to_string());
-        assert_eq!(missing_var(&env), ENV_WORKERS);
+        args.extend([ARG_MODEL.to_string(), "m".to_string()]);
+        assert_eq!(missing_arg(&args), ARG_WORKERS);
 
-        env.insert(ENV_WORKERS.to_string(), "regular=http://w:1".to_string());
-        assert_eq!(missing_var(&env), ENV_TOKENIZER);
+        args.extend([ARG_WORKERS.to_string(), "http://w:1".to_string()]);
+        assert_eq!(missing_arg(&args), ARG_TOKENIZER);
 
-        env.insert(
-            ENV_TOKENIZER.to_string(),
+        args.extend([
+            ARG_TOKENIZER.to_string(),
             "/models/tokenizer.json".to_string(),
-        );
-        assert_eq!(missing_var(&env), ENV_MOONCAKE_CONFIG);
+        ]);
+        assert_eq!(missing_arg(&args), ARG_MOONCAKE_CONFIG);
+
+        args.extend([
+            ARG_MOONCAKE_CONFIG.to_string(),
+            "/nonexistent/mooncake.json".to_string(),
+        ]);
+        assert_eq!(missing_arg(&args), ARG_MOONCAKE_LIBRARY);
     }
 
     #[test]
     fn whitespace_only_values_count_as_missing() {
-        let mut env = base_env();
-        env.insert(ENV_MODEL.to_string(), "   ".to_string());
-        assert_eq!(missing_var(&env), ENV_MODEL);
+        let args = with_args(&[(ARG_MODEL, "   ")]);
+        assert_eq!(missing_arg(&args), ARG_MODEL);
     }
 
     #[test]
     fn defaults_and_parsed_values() {
-        let env = with_env(&[
-            (ENV_LISTEN, "127.0.0.1:9000"),
-            (ENV_MODE, "pd"),
-            (ENV_POLICY, "least_loaded"),
-            (ENV_REQUEST_TIMEOUT_MS, "1000"),
-            (ENV_MAX_ATTEMPTS, "4"),
-            (ENV_HEALTH_INTERVAL_MS, "500"),
-            (ENV_HEALTH_TIMEOUT_MS, "250"),
-            (ENV_CB_FAILURES, "7"),
-            (ENV_CB_COOLDOWN_MS, "100"),
-            (ENV_CB_HALFOPEN_MAX, "2"),
-            (ENV_PREFIX_QUERY_BATCH, "64"),
-            (ENV_PREFIX_QUERY_CONCURRENCY, "3"),
-            (ENV_CHAT_TEMPLATE, "/models/template.jinja"),
+        let args = with_args(&[
+            (ARG_LISTEN, "127.0.0.1:9000"),
+            (ARG_POLICY, "least_loaded"),
+            (ARG_REQUEST_TIMEOUT_MS, "1000"),
+            (ARG_MAX_ATTEMPTS, "4"),
+            (ARG_HEALTH_INTERVAL_MS, "500"),
+            (ARG_HEALTH_TIMEOUT_MS, "250"),
+            (ARG_CB_FAILURES, "7"),
+            (ARG_CB_COOLDOWN_MS, "100"),
+            (ARG_CB_HALFOPEN_MAX, "2"),
+            (ARG_PREFIX_QUERY_BATCH, "64"),
+            (ARG_PREFIX_QUERY_CONCURRENCY, "3"),
+            (ARG_CHAT_TEMPLATE, "/models/template.jinja"),
         ]);
-        let config = config_from(&env).expect("config should parse");
+        let config = config_from(&args).expect("config should parse");
 
         assert_eq!(config.listen, "127.0.0.1:9000".parse().unwrap());
-        assert_eq!(config.mode, Mode::Pd);
+        assert_eq!(config.mode, Mode::Regular);
         assert_eq!(config.policy, Policy::LeastLoaded);
         assert_eq!(config.model, "qwen3-0.6b");
         assert_eq!(config.workers.len(), 1);
@@ -705,11 +946,12 @@ mod tests {
         assert_eq!(config.prefix_query_concurrency, 3);
         assert_eq!(config.mooncake.global_segment_size, 64 << 20);
         assert_eq!(config.mooncake.local_buffer_size, 16 << 20);
+        assert_eq!(config.mooncake_library, PathBuf::from(BASE_LIBRARY));
     }
 
     #[test]
     fn built_in_defaults_match_the_design() {
-        let config = config_from(&base_env()).expect("config should parse");
+        let config = config_from(&base_args()).expect("config should parse");
 
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(config.mode, Mode::Regular);
@@ -727,67 +969,156 @@ mod tests {
     }
 
     #[test]
-    fn worker_list_parsing() {
-        let workers =
-            parse_workers(" regular=http://10.0.0.1:8000 , regular=http://10.0.0.2:8000,")
-                .expect("regular workers");
-        assert_eq!(workers.len(), 2);
-        assert_eq!(workers[1].url, "http://10.0.0.2:8000");
-        assert_eq!(workers[0].to_string(), "regular=http://10.0.0.1:8000");
-
-        let workers =
-            parse_workers("prefill=http://p:8101,decode=http://d:8102").expect("pd workers");
-        assert_eq!(workers[0].role, WorkerRole::Prefill);
-        assert_eq!(workers[1].role, WorkerRole::Decode);
+    fn inline_flag_values_are_accepted() {
+        let path = write_mooncake_config(VALID_MOONCAKE);
+        let args = vec![
+            format!("{ARG_LISTEN}=127.0.0.1:7000"),
+            format!("{ARG_MODEL}=inline"),
+            format!("{ARG_WORKERS}=http://w:1"),
+            format!("{ARG_TOKENIZER}=/models/tokenizer.json"),
+            format!("{ARG_MOONCAKE_CONFIG}={}", path.display()),
+            format!("{ARG_MOONCAKE_LIBRARY}={BASE_LIBRARY}"),
+        ];
+        let config = config_from(&args).expect("inline values should parse");
+        assert_eq!(config.listen, "127.0.0.1:7000".parse().unwrap());
+        assert_eq!(config.model, "inline");
+        assert_eq!(config.workers[0].url, "http://w:1");
     }
 
     #[test]
-    fn worker_list_rejects_bad_entries() {
-        assert!(parse_workers("").is_err());
-        assert!(parse_workers("http://10.0.0.1:8000").is_err());
-        assert!(parse_workers("regular=").is_err());
-        assert!(parse_workers("bogus=http://10.0.0.1:8000").is_err());
-        assert!(parse_workers("regular=http://a,regular=http://b,foo").is_err());
+    fn later_flags_override_earlier_ones() {
+        let args = with_args(&[(ARG_LISTEN, "127.0.0.1:9001")]);
+        let config = config_from(&args).expect("config should parse");
+        assert_eq!(config.listen, "127.0.0.1:9001".parse().unwrap());
     }
 
     #[test]
-    fn worker_list_errors_name_the_variable() {
-        let env = with_env(&[(ENV_WORKERS, "regular")]);
-        match config_from(&env) {
-            Err(ConfigError::InvalidEnv { var, reason }) => {
-                assert_eq!(var, ENV_WORKERS);
-                assert!(reason.contains("role=url"), "reason: {reason}");
+    fn help_is_reported() {
+        for flag in ["-h", "--help"] {
+            match RouterConfig::from_args([flag]) {
+                Ok(ParseOutcome::Help) => {}
+                other => panic!("expected Help for {flag}, got {other:?}"),
             }
-            other => panic!("expected InvalidEnv, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_arguments_are_rejected() {
+        match RouterConfig::from_args(["--bogus"]) {
+            Err(ConfigError::UnknownArg { arg }) => assert_eq!(arg, "--bogus"),
+            other => panic!("expected UnknownArg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flags_without_values_are_reported() {
+        match RouterConfig::from_args([ARG_MODEL]) {
+            Err(ConfigError::MissingValue { arg }) => assert_eq!(arg, ARG_MODEL),
+            other => panic!("expected MissingValue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn worker_list_errors_name_the_flag() {
+        let args = with_args(&[(ARG_WORKERS, " , ")]);
+        match config_from(&args) {
+            Err(ConfigError::InvalidArg { arg, reason }) => {
+                assert_eq!(arg, ARG_WORKERS);
+                assert!(reason.contains("empty"), "reason: {reason}");
+            }
+            other => panic!("expected InvalidArg, got {other:?}"),
         }
     }
 
     #[test]
     fn invalid_mode_and_policy_are_named() {
-        for (var, value) in [(ENV_MODE, "batch"), (ENV_POLICY, "random")] {
-            let env = with_env(&[(var, value)]);
-            match config_from(&env) {
-                Err(ConfigError::InvalidEnv { var: seen, .. }) => assert_eq!(seen, var),
-                other => panic!("expected InvalidEnv for {var}, got {other:?}"),
+        for (flag, value) in [(ARG_MODE, "batch"), (ARG_POLICY, "random")] {
+            let args = with_args(&[(flag, value)]);
+            match config_from(&args) {
+                Err(ConfigError::InvalidArg { arg: seen, .. }) => assert_eq!(seen, flag),
+                other => panic!("expected InvalidArg for {flag}, got {other:?}"),
             }
         }
     }
 
     #[test]
     fn zero_valued_counts_are_rejected() {
-        for var in [
-            ENV_MAX_ATTEMPTS,
-            ENV_CB_FAILURES,
-            ENV_CB_HALFOPEN_MAX,
-            ENV_PREFIX_QUERY_BATCH,
-            ENV_PREFIX_QUERY_CONCURRENCY,
+        for flag in [
+            ARG_MAX_ATTEMPTS,
+            ARG_CB_FAILURES,
+            ARG_CB_HALFOPEN_MAX,
+            ARG_PREFIX_QUERY_BATCH,
+            ARG_PREFIX_QUERY_CONCURRENCY,
         ] {
-            let env = with_env(&[(var, "0")]);
-            match config_from(&env) {
-                Err(ConfigError::InvalidEnv { var: seen, .. }) => assert_eq!(seen, var),
-                other => panic!("expected InvalidEnv for {var}, got {other:?}"),
+            let args = with_args(&[(flag, "0")]);
+            match config_from(&args) {
+                Err(ConfigError::InvalidArg { arg: seen, .. }) => assert_eq!(seen, flag),
+                other => panic!("expected InvalidArg for {flag}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn pd_mode_builds_prefill_and_decode_workers() {
+        let config = config_from(&pd_args()).expect("pd config should parse");
+
+        assert_eq!(config.mode, Mode::Pd);
+        assert_eq!(config.workers.len(), 3);
+        assert_eq!(config.workers[0].role, WorkerRole::Prefill);
+        assert_eq!(config.workers[0].url, "http://127.0.0.1:8101");
+        assert_eq!(config.workers[1].role, WorkerRole::Prefill);
+        assert_eq!(config.workers[1].url, "http://127.0.0.1:8102");
+        assert_eq!(config.workers[2].role, WorkerRole::Decode);
+        assert_eq!(config.workers[2].url, "http://127.0.0.1:8201");
+    }
+
+    #[test]
+    fn pd_mode_requires_prefill_and_decode() {
+        for missing in [ARG_PREFILL, ARG_DECODE] {
+            let mut args = pd_args();
+            remove_flag(&mut args, missing);
+            match config_from(&args) {
+                Err(ConfigError::MissingArg { arg }) => assert_eq!(arg, missing),
+                other => panic!("expected MissingArg for {missing}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mode_specific_worker_flags_are_rejected() {
+        let mut args = base_args();
+        args.extend([ARG_PREFILL.to_string(), "http://p:1".to_string()]);
+        match config_from(&args) {
+            Err(ConfigError::InvalidArg { arg, .. }) => assert_eq!(arg, ARG_PREFILL),
+            other => panic!("expected InvalidArg for {ARG_PREFILL}, got {other:?}"),
+        }
+
+        let mut args = pd_args();
+        args.extend([ARG_WORKERS.to_string(), "http://w:1".to_string()]);
+        match config_from(&args) {
+            Err(ConfigError::InvalidArg { arg, .. }) => assert_eq!(arg, ARG_WORKERS),
+            other => panic!("expected InvalidArg for {ARG_WORKERS}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn url_list_parsing() {
+        let urls =
+            parse_urls(" http://10.0.0.1:8000 , http://10.0.0.2:8000,").expect("regular workers");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "http://10.0.0.1:8000");
+        assert_eq!(urls[1], "http://10.0.0.2:8000");
+
+        assert!(parse_urls("").is_err());
+        assert!(parse_urls(" , ").is_err());
+    }
+
+    #[test]
+    fn regular_workers_default_to_the_regular_role() {
+        let config = config_from(&base_args()).expect("config should parse");
+        assert_eq!(config.workers.len(), 1);
+        assert_eq!(config.workers[0].role, WorkerRole::Regular);
+        assert_eq!(config.workers[0].url, "http://127.0.0.1:8000");
     }
 
     #[test]

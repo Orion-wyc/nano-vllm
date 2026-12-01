@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "OpenAI-compatible router for nano-vllm workers with Mooncake prefix matching"
 publish = false
+default-run = "nanorouter"
 
 [[bin]]
 name = "nanorouter"

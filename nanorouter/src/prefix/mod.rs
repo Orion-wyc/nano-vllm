@@ -10,4 +10,4 @@ pub use keys::{
 pub use matcher::{
     KeyExists, KeyExistsError, MatchReason, MatcherError, PrefixMatcher, PrefixPlan,
 };
-pub use mooncake::{MooncakeKeyStore, MooncakeStoreError, STORE_LIBRARY_ENV};
+pub use mooncake::{MooncakeKeyStore, MooncakeStoreError};

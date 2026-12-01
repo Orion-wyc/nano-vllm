@@ -5,13 +5,13 @@ Covers the environment described in docs/20261201-02-nanorouter-design.md
 sections 5.1-5.4:
 
     Python 3.10-3.12 inside .venv, torch + torch_npu, the Mooncake Python
-    bindings, a valid MOONCAKE_CONFIG_PATH config, the libmooncake_store.so
+    bindings, a valid ``--config`` Mooncake JSON file, the libmooncake_store.so
     shared library, and a Rust toolchain.
 
 Usage:
 
-    .venv/bin/python scripts/verify_nanorouter_prereq.py
-    .venv/bin/python scripts/verify_nanorouter_prereq.py --json
+    .venv/bin/python scripts/verify_nanorouter_prereq.py --config /path/to/mooncake.json
+    .venv/bin/python scripts/verify_nanorouter_prereq.py --json --config /path/to/mooncake.json
 
 Exit code is 0 only when every required check passes. A missing NPU on a CPU
 node (torch.npu.is_available() == False) is reported as WARN, not FAIL.
@@ -308,14 +308,14 @@ def check_mooncake_python(checks: Checks) -> None:
     )
 
 
-def check_mooncake_config(checks: Checks):
-    """Validate MOONCAKE_CONFIG_PATH; return the normalized config or None."""
-    raw_path = os.environ.get("MOONCAKE_CONFIG_PATH", "").strip()
+def check_mooncake_config(checks: Checks, raw_path: str | None = None):
+    """Validate the Mooncake JSON config at ``raw_path``."""
+    raw_path = (raw_path or "").strip()
     if not raw_path:
         checks.add(
             "mooncake_config",
             FAIL,
-            "MOONCAKE_CONFIG_PATH is not set; export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json",
+            "no Mooncake config given; pass --config /path/to/mooncake.json",
         )
         return None
 
@@ -324,7 +324,7 @@ def check_mooncake_config(checks: Checks):
         checks.add(
             "mooncake_config",
             FAIL,
-            f"MOONCAKE_CONFIG_PATH={raw_path} does not point to a file",
+            f"--config {raw_path} does not point to a file",
             path=raw_path,
         )
         return None
@@ -413,14 +413,14 @@ def check_mooncake_config(checks: Checks):
     return normalized
 
 
-def check_mooncake_library(checks: Checks) -> None:
-    env_path = os.environ.get("MOONCAKE_STORE_LIBRARY", "").strip()
+def check_mooncake_library(checks: Checks, raw_path: str | None = None) -> None:
+    raw_path = (raw_path or "").strip()
     python_dir = f"python{sys.version_info.major}.{sys.version_info.minor}"
     default_path = Path(sys.prefix) / "lib" / python_dir / "site-packages" / "mooncake" / "libmooncake_store.so"
 
-    source = "MOONCAKE_STORE_LIBRARY" if env_path else "default site-packages path"
-    candidate = Path(env_path).expanduser() if env_path else default_path
-    if not env_path and not candidate.is_file():
+    source = "--library" if raw_path else "default site-packages path"
+    candidate = Path(raw_path).expanduser() if raw_path else default_path
+    if not raw_path and not candidate.is_file():
         matches = sorted(
             (Path(sys.prefix) / "lib").glob("python3.*/site-packages/mooncake/libmooncake_store.so")
         )
@@ -441,15 +441,15 @@ def check_mooncake_library(checks: Checks) -> None:
         return
 
     hint = (
-        "MOONCAKE_STORE_LIBRARY points to a missing file"
-        if env_path
+        "--library points to a missing file"
+        if raw_path
         else f"not found at {default_path}"
     )
     checks.add(
         "mooncake_store_library",
         FAIL,
         f"libmooncake_store.so {hint}; install mooncake-transfer-engine-npu==0.3.14 "
-        "or set MOONCAKE_STORE_LIBRARY",
+        "or pass --library /path/to/libmooncake_store.so",
         path=str(candidate),
         source=source,
         expected_default=str(default_path),
@@ -505,13 +505,13 @@ def check_expected_dependency(checks: Checks) -> None:
     )
 
 
-def run_checks() -> dict:
+def run_checks(config_path: str | None = None, library_path: str | None = None) -> dict:
     checks = Checks()
     check_python(checks)
     check_torch(checks)
     check_mooncake_python(checks)
-    config = check_mooncake_config(checks)
-    check_mooncake_library(checks)
+    config = check_mooncake_config(checks, config_path)
+    check_mooncake_library(checks, library_path)
     check_rust(checks)
     check_expected_dependency(checks)
 
@@ -556,9 +556,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="emit a machine-readable JSON report on stdout",
     )
+    parser.add_argument(
+        "--config",
+        help="path to the Mooncake JSON config",
+    )
+    parser.add_argument(
+        "--library",
+        help="path to libmooncake_store.so (default: discover in site-packages)",
+    )
     args = parser.parse_args(argv)
 
-    report = run_checks()
+    report = run_checks(args.config, args.library)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=False, default=str))
     else:

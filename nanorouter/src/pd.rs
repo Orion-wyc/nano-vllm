@@ -10,7 +10,7 @@
 //! The router does not interpret the handoff payload. It checks that
 //! `kv_transfer_params` is a JSON object and forwards it verbatim. A missing
 //! handoff or a retryable transport error moves the worker to `excluded` and
-//! tries the next candidate within `NANO_ROUTER_MAX_ATTEMPTS`.
+//! tries the next candidate within `--max-attempts`.
 //!
 //! If prefill succeeds but no decode worker is available, the request fails
 //! with [`PdError::NoDecodeWorker`] (`no_decode_worker`). The pinned prefill

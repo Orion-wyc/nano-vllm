@@ -4,8 +4,9 @@
 //! [`InternalInfo`] and pass these checks:
 //!
 //! - `status == "ok"` and `ready == true`;
-//! - `role` matches the role from `NANO_ROUTER_WORKERS`;
-//! - `model` matches `NANO_ROUTER_MODEL`;
+//! - `role` matches the flag it was registered under (`--workers`,
+//!   `--prefill` or `--decode`);
+//! - `model` matches `--model`;
 //! - `max_model_len` is absent or greater than zero;
 //! - `kv_scope` and `kv_fingerprint` are non-empty and `kv_block_size > 0`;
 //! - the `(scope, block_size, has_state, fingerprint)` tuple matches the first

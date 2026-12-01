@@ -265,6 +265,7 @@ fn router_config(
         prefix_query_batch: 16,
         prefix_query_concurrency: 2,
         mooncake: mooncake_config(),
+        mooncake_library: PathBuf::from("/opt/mooncake/libmooncake_store.so"),
     }
 }
 

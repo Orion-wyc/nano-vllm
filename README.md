@@ -38,42 +38,11 @@ remote A3 verification with `npu-dev`, limitations, and reproduction steps.
 
 ## Online Serving
 
-Install the serving extras and start the OpenAI-style API server:
+对外服务入口将改为独立的 Rust 网关 `nanorouter`，nano-vllm 只作为 P/D/Regular
+计算节点，通过内部协议注册。设计见
+[docs/20261201-02-nanorouter-design.md](docs/20261201-02-nanorouter-design.md)。
 
-```bash
-pip install -e '.[serving]'
-python -m nanovllm.serving.api_server \
-  --model /path/to/model \
-  --host 0.0.0.0 \
-  --port 8000
-```
-
-Verify the async engine, API server, and PD mode:
-
-```bash
-python scripts/verify_async_engine.py
-python scripts/verify_api_server.py
-python scripts/verify_pd.py
-python scripts/verify_pd_concurrent.py
-```
-
-On a single-device machine, set `NANO_VLLM_DECODE_DEVICE=0` for the PD scripts.
-See [docs/SERVING.md](docs/SERVING.md) for endpoints, streaming, multi-worker,
-PD mode, and A3 NPU examples.
-
-### PD with vllm-router
-
-Run prefill and decode on two cards and register both with `vllm-router`:
-
-```bash
-bash scripts/run_pd_router_demo.sh
-python scripts/verify_pd_router.py
-```
-
-The prefill worker stages KV cache and Qwen3.5 recurrent state; the decode
-worker fetches it through vllm-router's `kv_transfer_params` handoff. See
-[docs/PD_ROUTER.md](docs/PD_ROUTER.md) for architecture, protocol, load
-balancing, and remote A3 verification.
+旧的 Python API Server、vllm-router 集成和 HTTP/store KV 中转将随本次改造移除。
 
 ## Model Download
 

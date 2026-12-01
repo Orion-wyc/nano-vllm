@@ -3,10 +3,9 @@
 本文说明 nano-vllm 的 A3 NPU 适配内容，并在 NPU 环境给出以下复现方式：
 
 - 离线推理、算子对拍和端到端确定性验证。
-- 在线服务化：S2 单 worker、S3 Regular 单实例 + vllm-router、S4 Regular DP=2、S5 PD 分离 1P1D；S6 多 P/多 D 受 device 数量限制。单进程 PD 用于 CPU 或单 device 调试。
 - 从 CPU 节点通过 `npu-dev` 自动同步后运行（可选）。
 
-服务化复现以 NPU 环境为准，CPU 只用于数值对拍和快速调试。
+服务化章节已移除，新的 nanorouter 设计见 [20261201-02-nanorouter-design.md](20261201-02-nanorouter-design.md)。
 
 ## 1. 适配目标
 
@@ -24,7 +23,6 @@
 | Python | 3.12.9 |
 | 虚拟环境 | `/mnt/workspace/Envs/nano_vllm_a3` |
 | 模型 | Qwen3.5-0.8B |
-| vllm-router | 0.1.16（whl 或 Rust 二进制） |
 
 常用路径：
 
@@ -201,7 +199,7 @@ python example.py
 python bench.py
 ```
 
-在线服务化和两卡 PD 复现见第 4 章。
+在线服务化设计见 [20261201-02-nanorouter-design.md](20261201-02-nanorouter-design.md)。
 
 封装脚本也可以直接使用，它会自动 source CANN、激活 venv 并解析模型路径：
 
@@ -287,276 +285,9 @@ python scripts/verify_npu_logits.py --compare .ref_logits.pt
 - `torch_npu` 与 CANN 版本不匹配时，`torch.npu.is_available()` 可能为 `True`，但算子执行失败；优先使用本文表格中的版本组合。
 - 首次运行会创建线性注意力状态缓存，默认 `max_num_seqs=512` 时约 9 GB，属于预期行为。
 
-## 4. 在线服务化复现（NPU）
+## 4. 环境准备与可选远程同步
 
-本章所有命令都在 NPU 节点执行，场景编号与 [SERVING.md](SERVING.md) 一致。CPU 只用于数值对拍和快速调试，不作为服务化复现环境。
-
-### 4.1 环境
-
-```bash
-source /home/developer/Ascend/cann-9.3.0/set_env.sh
-cd /mnt/workspace/Works/nano-vllm
-source /mnt/workspace/Envs/nano_vllm_a3/bin/activate
-export NANO_VLLM_MODEL=/home/developer/models/models/Qwen--Qwen3.5-0.8B/snapshots/master
-pip install -e '.[serving]'
-```
-
-`npu-smi info` 应能看到两张可用设备。下面使用 device 0 和 device 1。
-
-S3-S6 需要 vllm-router：
-
-```bash
-export VLLM_ROUTER_BIN=/mnt/workspace/Works/vllm-router/target/release/vllm-router
-```
-
-也可以安装 whl：
-
-```bash
-pip install --force-reinstall /mnt/workspace/Works/vllm-router/dist/vllm_router-*.whl
-```
-
-### 4.2 S2：单 worker HTTP 直连
-
-```bash
-python -m nanovllm.serving.api_server \
-  --model "$NANO_VLLM_MODEL" \
-  --host 0.0.0.0 --port 8000 \
-  --device-id 0 --tp 1 --enforce-eager \
-  --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 512
-```
-
-另开终端直发请求：
-
-```bash
-curl -sS http://127.0.0.1:8000/health
-curl -sS http://127.0.0.1:8000/v1/models
-
-curl -sS http://127.0.0.1:8000/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"Hello, introduce yourself in one sentence.","max_tokens":8,"temperature":0}'
-
-curl -N http://127.0.0.1:8000/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"Hello, introduce yourself in one sentence.","max_tokens":8,"temperature":0,"stream":true}'
-
-curl -sS http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"1+10086等于多少？"}],"max_tokens":8,"temperature":0}'
-```
-
-### 4.3 S3：Regular 单实例（P/D 混部）+ vllm-router
-
-Regular worker 在单个实例内完成 prefill 和 decode，不做 PD 分离。
-
-```bash
-python -m nanovllm.serving.api_server \
-  --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8101 \
-  --device-id 0 --worker-id regular-1 \
-  --tp 1 --enforce-eager \
-  --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 512
-```
-
-router：
-
-```bash
-"$VLLM_ROUTER_BIN" --host 127.0.0.1 --port 8080 \
-  --worker-urls http://127.0.0.1:8101 \
-  --policy round_robin
-```
-
-curl：
-
-```bash
-curl -sS http://127.0.0.1:8080/health
-
-curl -sS http://127.0.0.1:8080/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"What is 1+1?","max_tokens":8,"temperature":0}'
-
-curl -N http://127.0.0.1:8080/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"What is 1+1?","max_tokens":8,"temperature":0,"stream":true}'
-
-curl -sS http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":8,"temperature":0}'
-```
-
-非流式响应应包含 `worker_role=regular`、`worker_id=regular-1`、`pd_transfer=false`。
-
-### 4.4 S4：Regular DP=2 + vllm-router
-
-两个 Regular worker 分别使用 device 0 和 device 1：
-
-```bash
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8101 --device-id 0 --worker-id regular-1 \
-  --enforce-eager --max-model-len 512 --max-num-seqs 8 \
-  --max-num-batched-tokens 512 --gpu-memory-utilization 0.3
-
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8102 --device-id 1 --worker-id regular-2 \
-  --enforce-eager --max-model-len 512 --max-num-seqs 8 \
-  --max-num-batched-tokens 512 --gpu-memory-utilization 0.3
-```
-
-router：
-
-```bash
-"$VLLM_ROUTER_BIN" --host 127.0.0.1 --port 8080 \
-  --worker-urls http://127.0.0.1:8101 http://127.0.0.1:8102 \
-  --policy round_robin
-```
-
-连续发送请求并观察 `worker_id`：
-
-```bash
-for i in 1 2 3 4; do
-  curl -sS http://127.0.0.1:8080/v1/completions \
-    -H 'Content-Type: application/json' \
-    -d '{"prompt":"What is 1+1?","max_tokens":8,"temperature":0}' \
-    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("worker_id"), d.get("worker_role"), d.get("pd_transfer"))'
-done
-```
-
-`round_robin` 应交替返回 `regular-1` 和 `regular-2`。
-
-### 4.5 S5：PD 分离 1P1D + vllm-router
-
-三个终端分别启动：
-
-```bash
-# 终端 1：device 0，prefill worker
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8101 --device-id 0 --role prefill \
-  --worker-id prefill-1 --advertise-url http://127.0.0.1:8101 \
-  --enforce-eager --max-model-len 512 --max-num-seqs 8 \
-  --max-num-batched-tokens 512
-
-# 终端 2：device 1，decode worker
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8102 --device-id 1 --role decode \
-  --worker-id decode-1 --enforce-eager --max-model-len 512 \
-  --max-num-seqs 8 --max-num-batched-tokens 512
-
-# 终端 3：vllm-router
-"$VLLM_ROUTER_BIN" --host 127.0.0.1 --port 8080 \
-  --vllm-pd-disaggregation \
-  --prefill http://127.0.0.1:8101 none \
-  --decode http://127.0.0.1:8102 \
-  --policy round_robin
-```
-
-curl：
-
-```bash
-curl -sS http://127.0.0.1:8101/health
-curl -sS http://127.0.0.1:8102/health
-curl -sS http://127.0.0.1:8080/health
-
-curl -sS http://127.0.0.1:8080/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"What is 1+1?","max_tokens":8,"temperature":0}'
-
-curl -N http://127.0.0.1:8080/v1/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"What is 1+1?","max_tokens":8,"temperature":0,"stream":true}'
-
-curl -sS http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":8,"temperature":0}'
-```
-
-非流式响应应包含 `worker_role=decode`、`worker_id=decode-1`、`pd_transfer=true`。
-
-### 4.6 S6：PD 分离多 P/多 D
-
-代码支持多个 prefill 和 decode worker：每个 worker 是独立 `api_server` 进程，router 可重复使用 `--prefill` / `--decode` 注册。当前限制是 device 数量：
-
-- NPU 当前只有 2 个 device，已验证 S5（1P1D）。
-- 多 P/多 D 需要至少 3 个 worker 槽位；2P1D 可以共置验证，2P2D 需要 4 个 device。
-- CPU 上已验证 2P1D：两个 prefill 共置、一个 decode，4 个请求在 P1/P2 上各命中 2 次。
-
-2P1D 共置示例：
-
-```bash
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8101 --device-id 0 --role prefill \
-  --worker-id prefill-1 --advertise-url http://127.0.0.1:8101 \
-  --enforce-eager --max-model-len 512 --max-num-seqs 8 \
-  --max-num-batched-tokens 512 --gpu-memory-utilization 0.2
-
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8103 --device-id 0 --role prefill \
-  --worker-id prefill-2 --advertise-url http://127.0.0.1:8103 \
-  --enforce-eager --max-model-len 512 --max-num-seqs 8 \
-  --max-num-batched-tokens 512 --gpu-memory-utilization 0.2
-
-python -m nanovllm.serving.api_server --model "$NANO_VLLM_MODEL" \
-  --host 127.0.0.1 --port 8102 --device-id 1 --role decode \
-  --worker-id decode-1 --enforce-eager --max-model-len 512 \
-  --max-num-seqs 8 --max-num-batched-tokens 512 \
-  --gpu-memory-utilization 0.3
-```
-
-router：
-
-```bash
-"$VLLM_ROUTER_BIN" --host 127.0.0.1 --port 8080 \
-  --vllm-pd-disaggregation \
-  --prefill http://127.0.0.1:8101 none \
-  --prefill http://127.0.0.1:8103 none \
-  --decode http://127.0.0.1:8102 \
-  --policy round_robin
-```
-
-curl 端点与 4.5 相同。多 P/多 D 的 NPU 验证待 device 数量增加后展开。
-
-### 4.7 其他模式：单进程 PD
-
-单进程 PD 适合 CPU 或单 device 调试。当前 A3 环境下双 device 同时加载两个引擎可能受 torch_npu/驱动状态影响，不作为两卡 NPU 复现路径。
-
-```bash
-python -m nanovllm.serving.api_server \
-  --model "$NANO_VLLM_MODEL" \
-  --host 0.0.0.0 --port 8000 \
-  --pd --prefill-device 0 --decode-device 0 \
-  --tp 1 --enforce-eager \
-  --max-model-len 512 --max-num-seqs 8 --max-num-batched-tokens 512
-```
-
-### 4.8 自动化验证脚本
-
-```bash
-python scripts/verify_async_engine.py
-python scripts/verify_api_server.py
-python scripts/verify_router_regular.py
-python scripts/verify_pd_router.py
-python scripts/verify_mooncake_store.py
-python scripts/verify_mooncake_pd.py
-```
-
-一键启动两卡 PD 服务并发送 smoke 请求：
-
-```bash
-VLLM_ROUTER_BIN=/mnt/workspace/Works/vllm-router/target/release/vllm-router \
-KEEP_RUNNING=0 SMOKE_REQUEST=1 bash scripts/run_pd_router_demo.sh
-```
-
-Mooncake KV 后端的一键启动和 smoke 请求：
-
-```bash
-KEEP_RUNNING=0 SMOKE_REQUEST=1 bash scripts/run_mooncake_pd_demo.sh
-```
-
-`verify_pd.py` 和 `verify_pd_concurrent.py` 是单进程 PD 的引擎对拍脚本，建议在 CPU 或单 device 环境运行。
-
-Mooncake 后端在 A3 NPU 上已验证：第二次共享前缀请求 `prefix_hit_blocks=1`，`kv_store=mooncake`，prefill 日志没有 `/internal/pd/transfer` 请求，返回文本与直接生成一致。对象模型、容量计算和失败模式见 [MOONCAKE_KV_DESIGN.md](MOONCAKE_KV_DESIGN.md)。
-
-## 5. 环境准备与可选远程同步
-
-### 5.1 CPU 节点
+### 4.1 CPU 节点
 
 CPU 节点只用于数值对拍，不执行 NPU 算子：
 
@@ -567,7 +298,7 @@ bash scripts/setup_a3_env.sh
 
 CPU 没有 NPU，`check_npu_env.py` 会显示 `npu available False`，属正常。
 
-### 5.2 使用 npu-dev 从 CPU 同步到 NPU（可选）
+### 4.2 使用 npu-dev 从 CPU 同步到 NPU（可选）
 
 如果不在 NPU 环境内直接操作，可以通过 `npu-dev` 自动同步代码、环境和模型。远程实例可能在会话之间切换 pod，建议始终让 `run` 自动同步。
 
@@ -607,9 +338,9 @@ python3 "$NPU_DEV" run \
   -- /mnt/workspace/Envs/nano_vllm_a3/bin/python example.py
 ```
 
-## 6. 验证结果
+## 5. 验证结果
 
-### 6.1 模型数学对拍
+### 5.1 模型数学对拍
 
 `scripts/verify_npu_logits.py` 直接构建模型并执行 prefill-only forward，不经过 paged KV。
 
@@ -632,7 +363,7 @@ mean_abs_diff = 0.027975
 
 误差来自 bf16 舍入，top-5 完全一致。
 
-### 6.2 Paged attention 对拍
+### 5.2 Paged attention 对拍
 
 `scripts/verify_npu_attention.py` 用随机 Q/K/V 覆盖三种路径，并与手写 softmax 参考实现对比：
 
@@ -642,7 +373,7 @@ mean_abs_diff = 0.027975
 | chunked prefill paged | 0.999999 | 0.001951 |
 | decode paged | 0.999998 | 0.003423 |
 
-### 6.3 端到端确定性对拍
+### 5.3 端到端确定性对拍
 
 `scripts/verify_npu_generate.py` 使用 `temperature=1e-5` 近似贪心，覆盖两个请求，其中第二个是 160 token 长 prompt，用于触发 chunked prefill。
 
@@ -653,7 +384,7 @@ request=0 token_ids=[271, 9419, 11, 353, 1044, 264, 795, 26578, 13, 271, 248068,
 request=1 token_ids=[23066, 1814, 23066, 1814, 23066, 1814, 23066, 1814, 23066, 1814, 23066, 1814, 23066, 1814, 23066, 1814]
 ```
 
-### 6.4 example.py
+### 5.4 example.py
 
 A3 上 `example.py` 正常生成。实测输出示例：
 
@@ -672,27 +403,9 @@ Prefill ≈ 58 tok/s
 Decode  ≈ 9-19 tok/s
 ```
 
-### 6.5 在线服务化：S2-S5
+## 6. 复现验证清单
 
-NPU 上已验证：
-
-- S2 单 worker HTTP 直连：device 0 上 `/health`、`/v1/models`、非流式补全、SSE 流式补全和 chat completions 均通过；curl 直发同样通过。
-- S3 Regular 单实例 + vllm-router：device 0 的 Regular worker 通过 `--worker-urls` 注册，4 个请求全部命中 `regular-1`，响应 `worker_role=regular`、`pd_transfer=false`。
-- S4 Regular DP=2 + vllm-router：device 0/1 两个 Regular worker，8 个请求在 `regular-1` / `regular-2` 上各命中 4 次。
-- S5 PD 分离 1P1D + vllm-router：device 0 运行 prefill worker、device 1 运行 decode worker，router 使用 `--vllm-pd-disaggregation --policy round_robin`。curl 非流式、流式和 chat 均通过，`pd_transfer=true`，返回文本与单请求直接生成完全一致。
-- `verify_router_regular.py`：S3/S4 通过，DP=2 分布为 4/4。
-- `verify_pd_router.py`：S5 在 `max_tokens=1/8/16` 下通过。
-- `scripts/run_pd_router_demo.sh`：`KEEP_RUNNING=0 SMOKE_REQUEST=1` 完成两卡启动和 smoke 请求。
-- Mooncake Store：`verify_mooncake_store.py` 在 NPU 上完成 3 MiB 和 20 MiB 对象读写，内容一致。
-- Mooncake PD：`verify_mooncake_pd.py` 使用 404 token 共享前缀发送两次请求，第一次 `prefix_hit_blocks=0`，第二次 `prefix_hit_blocks=1`；两次 `kv_store=mooncake`、`pd_transfer=true`，prefill 日志没有 `/internal/pd/transfer` 请求，返回文本与直接生成一致。
-
-S6 多 P/多 D：代码已支持，CPU 上验证了 2P1D；当前 NPU 只有 2 个 device，未展开多实例验证。
-
-当前 A3 环境未将单进程 `--pd` 的双 device 启动作为验证项；两卡 PD 以 4.5 的独立 worker 模式为准。单进程 PD 引擎对拍在 CPU 上验证。
-
-## 7. 复现验证清单
-
-### 7.1 NPU 直接运行
+### 6.1 NPU 直接运行
 
 1. 加载环境：
 
@@ -740,23 +453,7 @@ S6 多 P/多 D：代码已支持，CPU 上验证了 2P1D；当前 NPU 只有 2 �
    rm -f .ref_logits.pt
    ```
 
-7. 单 worker 与 Regular router：
-
-   按 4.2 启动单 worker 并用 curl 直发，或运行 `python scripts/verify_api_server.py`。按 4.3 启动 Regular 单实例 + router，按 4.4 启动 Regular DP=2，然后用 curl 观察 `worker_id`；也可以运行 `python scripts/verify_router_regular.py`。
-
-8. PD 分离 1P1D + vllm-router：
-
-   按 4.5 启动两个 worker 和 router，然后用 curl 直发请求；也可以运行 `python scripts/verify_pd_router.py` 或 `KEEP_RUNNING=0 SMOKE_REQUEST=1 bash scripts/run_pd_router_demo.sh`。
-
-9. 多 P/多 D：
-
-   代码已支持，当前 2 卡环境不展开 NPU 验证；CPU 2P1D 已验证。device 数量增加后按 4.6 扩展。
-
-10. Mooncake KV 后端：
-
-   先运行 `python scripts/verify_mooncake_store.py`，再运行 `python scripts/verify_mooncake_pd.py`；也可以按 4.8 的一键脚本启动后，用 curl 发两个共享前缀的请求，观察 `prefix_hit_blocks` 和 `kv_store=mooncake`。
-
-### 7.2 npu-dev 模式
+### 6.2 npu-dev 模式
 
 1. 同步并检查环境：
 
@@ -778,10 +475,10 @@ S6 多 P/多 D：代码已支持，CPU 上验证了 2P1D；当前 NPU 只有 2 �
    done
    ```
 
-## 8. 已知限制
+## 7. 已知限制
 
 - Qwen3.5 当前只支持 `tensor_parallel_size=1`。
-- 单进程 `--pd` 在两个 NPU device 上同时加载两个引擎，当前 A3 环境可能受 torch_npu/驱动状态影响；两卡 PD 使用独立 worker + vllm-router（4.4）。
+- 单进程 `--pd` 在两个 NPU device 上同时加载两个引擎，当前 A3 环境可能受 torch_npu/驱动状态影响。
 - NPU 上强制 eager，未接入 `torch.npu` graph capture。
 - Attention 使用逐序列 SDPA，decode batch 较大时 Python 循环和 D2H 同步开销明显。
 - Gated DeltaNet 使用纯 torch 回退，未接入 NPU 融合算子。
@@ -791,7 +488,7 @@ S6 多 P/多 D：代码已支持，CPU 上验证了 2P1D；当前 NPU 只有 2 �
 
 后续可优化方向：NPU Graph、Fused Infer Attention、GDN 融合算子、full-attention 层 prefix caching、多卡 HCCL tensor parallel。
 
-## 9. 常见问题
+## 8. 常见问题
 
 ### CANN 未加载
 
@@ -874,7 +571,7 @@ CPU 没有 `mem_get_info`，`allocate_kv_cache` 已固定回退到 256 个 block
 
 `scripts/setup_a3_env.sh` 已包含该处理。
 
-## 10. 变更文件
+## 9. 变更文件
 
 新增：
 
@@ -887,12 +584,6 @@ CPU 没有 `mem_get_info`，`allocate_kv_cache` 已固定回退到 256 个 block
 - `scripts/verify_npu_logits.py`
 - `scripts/verify_npu_attention.py`
 - `scripts/verify_npu_generate.py`
-- `nanovllm/serving/pd_transfer.py`
-- `nanovllm/serving/pd_worker.py`
-- `scripts/run_pd_router_demo.sh`
-- `scripts/verify_pd_router.py`
-- `scripts/verify_router_regular.py`
-- `tests/test_pd_transfer.py`
 
 修改：
 

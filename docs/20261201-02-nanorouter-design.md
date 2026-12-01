@@ -1,0 +1,710 @@
+# nanorouter 与 Mooncake 前缀匹配、TE 传输、KV 池化设计
+
+## 1. 结论与范围
+
+本次是一次全新开发，不保留旧实现和旧接口。vllm-router、旧的 HTTP/store KV 中转、旧的 `--mooncake-*` 参数和旧 OpenAI worker 协议全部移除。
+
+最终形态：
+
+- 新增 `nanorouter/`，纯 Rust 实现的对外 EntryPoint。
+- 新增 worker 内部 KV 协议，nano-vllm 只作为 P/D/Regular 计算节点。
+- P/D KV 传输只走 Mooncake TransferEngine，D 实例 Pull。
+- 前缀查询只走 Mooncake native C API，无 HTTP 兜底。
+- Mooncake 连接参数只从 `MOONCAKE_CONFIG_PATH` 读取。
+- worker 的 KV 行为通过一份 `kv-transfer-config` 传递，结构对齐参考仓库的 `MoRIIOConfig`。
+
+---
+
+## 2. 目标架构
+
+```mermaid
+flowchart LR
+    C[client] --> NR[nanorouter<br/>Rust entrypoint]
+    NR -->|"token_ids + prefix_match"| P[prefill worker]
+    NR -->|"token_ids + kv_transfer_params"| D[decode worker]
+    NR -->|"native batch_is_exist"| MS[(Mooncake Store)]
+    P -->|"池化 Put / 前缀 Get"| MS
+    D -->|"池化 Get"| MS
+    P -->|"注册 KV/state 显存"| TE[TransferEngine]
+    D -->|"TE Read（Pull）"| TE
+    D -->|"TransferNotify"| P
+```
+
+| 组件 | 负责 | 不负责 |
+| --- | --- | --- |
+| nanorouter | OpenAI 协议、tokenizer、选路、健康、断路、前缀查询、P/D 编排 | 模型计算、KV 字节搬运、显存管理 |
+| prefill worker | prefill 计算、池化读写、TE 注册、D 完成后释放 | 对外协议、选路 |
+| decode worker | decode 计算、TE Pull、池化读写、notify | 对外协议、选路 |
+
+worker 只监听内网地址，不对外提供 OpenAI 接口。所有客户端请求只经过 nanorouter。
+
+---
+
+## 3. nanorouter 设计
+
+### 3.1 目录与 crate
+
+```text
+nanorouter/
+  Cargo.toml
+  src/
+    main.rs
+    config.rs          # Router 环境变量
+    server.rs          # axum 路由
+    tokenizer.rs       # tokenizer.json + chat template
+    registry.rs        # worker 注册、inflight
+    health.rs          # 周期探活与布局校验
+    breaker.rs         # 断路器
+    selection.rs       # round_robin / least_loaded / prefix_aware
+    proxy.rs           # 普通请求、SSE、usage
+    pd.rs              # 两阶段 P/D
+    prefix/
+      mod.rs
+      keys.rs          # 与 Python 一致的链式哈希
+      matcher.rs       # 连续命中、H/S、reason
+      mooncake.rs      # native C API FFI
+    metrics.rs
+```
+
+依赖：`axum`、`tokio`、`reqwest`、`tokenizers`、`minijinja`、`sha2`、`hex`、`libloading`、`serde`、`serde_json`、`tracing`、`metrics`。
+
+### 3.2 配置
+
+**nanorouter 自身**
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `NANO_ROUTER_LISTEN` | `0.0.0.0:8080` | 监听地址 |
+| `NANO_ROUTER_MODE` | `regular` | `regular` 或 `pd` |
+| `NANO_ROUTER_MODEL` | 必填 | 对外模型名 |
+| `NANO_ROUTER_WORKERS` | 必填 | worker 列表 |
+| `NANO_ROUTER_TOKENIZER` | 必填 | `tokenizer.json` 或模型目录 |
+| `NANO_ROUTER_CHAT_TEMPLATE` | 空 | 自定义模板路径 |
+| `NANO_ROUTER_POLICY` | `prefix_aware` | `round_robin` / `least_loaded` / `prefix_aware` |
+| `NANO_ROUTER_REQUEST_TIMEOUT_MS` | `600000` | 整请求截止时间 |
+| `NANO_ROUTER_MAX_ATTEMPTS` | `3` | 单阶段最大尝试次数 |
+| `NANO_ROUTER_HEALTH_INTERVAL_MS` | `10000` | 探活周期 |
+| `NANO_ROUTER_HEALTH_TIMEOUT_MS` | `2000` | 单次探活超时 |
+| `NANO_ROUTER_CB_FAILURES` | `5` | 连续失败阈值 |
+| `NANO_ROUTER_CB_COOLDOWN_MS` | `30000` | 断路器冷却 |
+| `NANO_ROUTER_CB_HALFOPEN_MAX` | `1` | 半开并发试探 |
+| `NANO_ROUTER_PREFIX_QUERY_BATCH` | `256` | 单次 `batch_is_exist` 上限 |
+| `NANO_ROUTER_PREFIX_QUERY_CONCURRENCY` | `8` | 在途查询上限 |
+
+worker 列表：
+
+```text
+NANO_ROUTER_WORKERS=regular=http://10.0.0.1:8000,regular=http://10.0.0.2:8000
+NANO_ROUTER_WORKERS=prefill=http://10.0.0.1:8101,decode=http://10.0.0.2:8102
+```
+
+**Mooncake**
+
+只认一个变量：
+
+| 变量 | 说明 |
+| --- | --- |
+| `MOONCAKE_CONFIG_PATH` | 必填，指向 `mooncake.json` |
+
+```json
+{
+  "local_hostname": "127.0.0.1",
+  "metadata_server": "P2PHANDSHAKE",
+  "global_segment_size": 67108864,
+  "local_buffer_size": 16777216,
+  "protocol": "tcp",
+  "device_name": "",
+  "master_server_address": "127.0.0.1:50051",
+  "tenant_id": "default"
+}
+```
+
+规则：
+
+- 文件缺失、JSON 非法或字段类型错误时启动失败。
+- Router 与所有 worker 指向同一个文件。
+- 整数字节和 `"64MB"` / `"1GB"` 字符串都接受。
+- 不采用 `global_segment_size=0`。示例值是已验证的 64 MiB / 16 MiB。
+- 动态库优先按 rpath 和 site-packages 查找；非标准安装用可选的 `MOONCAKE_LIB_DIR` 指定目录，不参与 Store 配置。
+
+### 3.3 启动流程
+
+```text
+1. 读 Router 环境变量
+2. 读 MOONCAKE_CONFIG_PATH 并校验
+3. 加载 tokenizer.json 与 chat template
+4. 加载 libmooncake_store.so，解析符号，创建 store 并 setup
+5. 拉取所有 worker 的 /internal/info，校验 role、model、scope、block_size、fingerprint
+6. 启动周期健康检查
+7. 对外监听
+```
+
+任一步失败直接退出。
+
+### 3.4 tokenizer
+
+- `tokenizers::Tokenizer::from_file` 加载 `tokenizer.json`。
+- completions：编码成 token IDs 后发给 worker，worker 不再编码。
+- chat：读取 `tokenizer_config.json` 的 `chat_template`，用 `minijinja` 渲染后编码。
+- 流式响应直接透传 worker 的 `delta_text`，Router 不二次解码。
+
+兼容要求：
+
+- 与 Python `AutoTokenizer.from_pretrained(..., use_fast=True).encode` 的 token IDs 完全一致。
+- 与 `apply_chat_template(tokenize=False, add_generation_prompt=True)` 的输出一致。
+- 200 条对拍用例作为 CI 门禁。
+
+### 3.5 前缀匹配
+
+#### 3.5.1 key 定义
+
+必须与 worker 写入端逐字节一致：
+
+```text
+block_tokens = uint32_le(t0) || uint32_le(t1) || ... || uint32_le(tn)
+scope_bytes  = utf8(scope)
+
+h0 = sha256(scope_bytes || 0x00 || block_tokens_0)
+hi = sha256(h_i-1_raw || block_tokens_i)
+
+kv_key(h)    = "nano:kv:v1:{scope}:{hex(h)}"
+state_key(h) = "nano:state:v1:{scope}:{hex(h)}"
+```
+
+要点：
+
+- 上一块用 32 字节原始 digest，不是 hex。
+- 首块拼 `scope || 0x00`，后续不拼 scope。
+- token 用小端 uint32。
+
+固定向量的 Python/Rust key 对拍作为门禁。
+
+#### 3.5.2 native FFI
+
+运行时 `libloading` 加载，声明参考 `../torch_tutorial/mooncake_demo/rust_match/src/native.rs`：
+
+```rust
+type RawStore = *mut c_void;
+
+unsafe extern "C" {
+    fn mooncake_store_create() -> RawStore;
+    fn mooncake_store_destroy(store: RawStore);
+    fn mooncake_store_setup(
+        store: RawStore,
+        local_hostname: *const c_char,
+        metadata_server: *const c_char,
+        global_segment_size: u64,
+        local_buffer_size: u64,
+        protocol: *const c_char,
+        device_name: *const c_char,
+        master_server_addr: *const c_char,
+    ) -> c_int;
+    fn mooncake_store_batch_is_exist(
+        store: RawStore,
+        keys: *const *const c_char,
+        count: usize,
+        results_out: *mut c_int,
+    ) -> c_int;
+}
+```
+
+实现约束：
+
+- `rc != 0` 视为本次查询失败，按未命中处理。
+- 单 key 负值视为未确认，置 `false`。
+- 阻塞调用统一 `spawn_blocking`，信号量限制在途。
+- 按 `NANO_ROUTER_PREFIX_QUERY_BATCH` 分批，失败后保留已确认前缀。
+- `local_hostname` 取配置文件；为空时 UDP 探测本机出口 IP，回退 `127.0.0.1`。
+
+性能参考（同机 loopback，Mooncake 0.3.14）：
+
+| blocks | HTTP 逐 key | native 逐 key | native 批量 |
+| ---: | ---: | ---: | ---: |
+| 64 | 22.1 ms | 4.0 ms | 0.14 ms |
+| 256 | 91.6 ms | 13.7 ms | 0.35 ms |
+| 1024 | 426.3 ms | 64.0 ms | 1.27 ms |
+
+#### 3.5.3 查询流程
+
+```mermaid
+flowchart TD
+    A[token_ids] --> B[按 block_size 切块]
+    B --> C[链式哈希生成 kv/state keys]
+    C --> D[分批 native batch_is_exist]
+    D --> E{连续命中且状态齐?}
+    E -->|否| F[截断]
+    E -->|是| G[继续]
+    G --> E
+    F --> H["H = 命中块 × block_size"]
+    H --> I["S = max(0, H - block_size)"]
+    I --> J[PrefixPlan]
+```
+
+规则：
+
+- 候选上限扣 `lookahead_tokens` 后向下对齐。`lookahead_tokens` 由 worker 在 `/internal/info` 上报，Router 不再单独配置。
+- 从第 0 块开始，遇到 KV 缺失即截断。
+- 有 state 时，每个边界都要求 state key；缺失则回退到上一个有状态的边界。
+- 只有一块命中时只用于工作量估算，不下发 `prefix_match`。
+- 查询失败或超时返回空计划，请求走完整 prefill。
+
+worker 上报 `kv_capabilities.pool=false` 时，Router 跳过前缀查询，直接按负载选路。
+
+#### 3.5.4 scope 与布局
+
+来源优先级：`/internal/info` 上报 > 环境变量覆盖（仅排障）。
+
+启动时校验同角色 worker 的 `kv_scope`、`kv_block_size`、`kv_fingerprint`、`kv_has_state` 一致，否则拒绝启动。
+
+### 3.6 tenant 限制
+
+Mooncake 0.3.14 的 C API 不带 `tenant_id`。处理方式：
+
+1. `dlsym` 探测带 tenant 的扩展符号，存在则使用。
+2. 不存在时把配置文件的 `tenant_id` 拼进 `scope`，做 key 命名空间隔离。
+3. 启动日志打印库版本和实际隔离方式。
+
+验收必须包含跨租户同 key 不可见的测试。
+
+### 3.7 健康检查与断路器
+
+健康检查：
+
+- 启动同步探测一次，失败拒绝启动。
+- 运行期按周期并发探测 `/internal/info`。
+- 校验 `status`、`role`、`model`、`kv_scope`、`kv_block_size`、`kv_fingerprint`、`max_model_len`。
+- 角色或布局变化视为不健康，需要人工重启。
+
+断路器：
+
+```text
+Closed --连续失败达到阈值--> Open
+Open --冷却结束--> HalfOpen
+HalfOpen --成功--> Closed
+HalfOpen --失败--> Open
+```
+
+- 计入失败：连接失败、5xx、worker 响应超时。
+- 不计入失败：4xx、客户端取消、Router 本地排队超时、整请求到期。
+- HalfOpen 只放 `HALFOPEN_MAX` 个真实请求。
+
+PD 模式 P 和 D 独立计数；P 成功后 D 全不可用返回 `no_decode_worker`。
+
+### 3.8 负载均衡与重试
+
+- 每个 worker 维护 `inflight: AtomicUsize`。
+- 策略：
+
+| 策略 | 行为 |
+| --- | --- |
+| `round_robin` | 健康 worker 间轮询 |
+| `least_loaded` | 选 `inflight` 最小，平局轮询 |
+| `prefix_aware` | 先按 `prompt_len - hit_tokens` 排序，再按 `inflight`，平局轮询 |
+
+共享池下命中不绑定 worker，`prefix_aware` 只影响预计 prefill 工作量。
+
+重试：
+
+- 只重试连接失败、5xx、上游提前断连。
+- 失败 worker 加入 `excluded`，只在剩余候选中选。
+- P 重试不换阶段，沿用原截止时间。
+
+### 3.9 P/D 编排与直接交接
+
+本次不使用 Mooncake manifest 对象做交接。P 的交接信息直接放在响应里，Router 原样转给 D。这样可以少一次对象存储往返，也不需要 P/D 相互定位。
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as nanorouter
+    participant P as Prefill
+    participant D as Decode
+    C->>R: OpenAI 请求
+    R->>R: tokenize + prefix match
+    R->>P: /internal/generate（max_tokens=1）+ prefix_match
+    P->>P: prefill，pin block
+    P-->>R: 首 token + kv_transfer_params
+    R->>D: /internal/generate + kv_transfer_params
+    D->>P: TE Read + TransferNotify
+    D-->>R: token 流
+    R-->>C: SSE / JSON
+```
+
+P 返回的 `kv_transfer_params`：
+
+```json
+{
+  "do_remote_prefill": true,
+  "transfer_id": "xfer-...",
+  "remote_request_id": "...",
+  "agent_metadata": {
+    "engine_id": "...",
+    "segment": "10.0.0.1:12345",
+    "layout_fingerprint": "...",
+    "planes_base": ["0x7f..", "..."],
+    "block_stride": 3145728,
+    "block_bytes": 3145728,
+    "state_bases": ["0x7f..", "..."],
+    "state_bytes": 20971520,
+    "remote_block_ids": [3, 4, 5],
+    "remote_state_id": 7,
+    "first_token": 1234,
+    "eos_token_id": 151645
+  }
+}
+```
+
+- Router 不解释字段，只做校验和透传。
+- D 校验 `layout_fingerprint`，按平面生成 PullRange。
+- P 在收到 `pd_pull_done` 前保持 block pin；超时兜底释放。
+- P 响应丢失时，Router 按失败处理；重试会重新 prefill，不复用已 pin 的 block。
+
+### 3.10 失败与降级
+
+| 场景 | 行为 |
+| --- | --- |
+| Mooncake 库加载或 setup 失败 | 启动失败 |
+| 前缀查询超时/失败 | 按未命中，请求继续 |
+| 布局不一致 | 启动失败或剔除 worker |
+| 无健康 worker | 503 |
+| P 成功但 D 全不可用 | 503 `no_decode_worker` |
+| worker 断连 | 可重试错误，超过次数返回 502 |
+| 客户端断开 | 取消上游，不重试 |
+| P 交接超时 | 释放 pin，请求失败 |
+
+---
+
+## 4. worker 改造
+
+### 4.1 布局契约
+
+新增 `nanovllm/serving/layout.py`：
+
+```python
+@dataclass(frozen=True)
+class KVLayout:
+    scope: str
+    block_size: int
+    num_kv_layers: int
+    num_kv_heads: int
+    head_dim: int
+    dtype_itemsize: int
+    num_blocks: int
+    num_state_slots: int
+    fingerprint: str
+
+    def block_segments(self, block_id: int) -> tuple[Segment, ...]: ...
+    def state_segments(self, state_slot: int) -> tuple[Segment, ...]: ...
+```
+
+nano 的 KV cache 是 `[2, L, N, B, H, D]`，一个 block 对应 `2 × L` 段，每段 `B*H*D*itemsize` 字节。池化对象和 TE range 共用这套换算。
+
+### 4.2 worker 内部 API
+
+只保留内部协议，不再实现 OpenAI 协议。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/internal/info` | 健康、布局、能力 |
+| GET | `/internal/health` | 轻量探活 |
+| POST | `/internal/generate` | 生成，支持 SSE |
+| POST | `/internal/abort` | 取消 |
+
+`/internal/info`：
+
+```json
+{
+  "status": "ok",
+  "ready": true,
+  "role": "P",
+  "model": "...",
+  "max_model_len": 4096,
+  "kv_scope": "...",
+  "kv_block_size": 256,
+  "kv_has_state": true,
+  "kv_fingerprint": "...",
+  "kv_planes": 12,
+  "kv_plane_bytes": 3145728,
+  "kv_lookahead_tokens": 0,
+  "kv_capabilities": {"pool": true, "transfer_engine": true}
+}
+```
+
+`/internal/generate` 请求：
+
+```json
+{
+  "request_id": "...",
+  "token_ids": [1, 2, 3],
+  "sampling": {
+    "max_tokens": 128,
+    "temperature": 0.6,
+    "top_p": 1.0,
+    "top_k": -1,
+    "ignore_eos": false,
+    "stop": ["..."]
+  },
+  "prefix_match": {
+    "resume_position": 512,
+    "num_blocks": 2,
+    "num_tokens": 512,
+    "block_hashes": ["..."],
+    "state_key": "nano:state:v1:...",
+    "reason": "hit"
+  },
+  "kv_transfer_params": null,
+  "stream": true
+}
+```
+
+响应事件保持现有内部结构：`request_id`、`token_ids`、`delta_text`、`finished`、`finish_reason`、`usage`、`kv_transfer_params`。Router 负责转换成 OpenAI 响应。
+
+### 4.3 TE 传输
+
+新增 `nanovllm/serving/transfer_engine.py`、`kv_registry.py`、`pd_handoff.py`，重写 `pd_worker.py`：
+
+- 进程级 TE 单例，池化和 P/D 共用，按 `(ptr, nbytes)` 去重注册。
+- P：prefill 后 pin block，注册 KV/state，生成 `agent_metadata`。
+- D：校验 fingerprint，按平面生成 PullRange，`batch_transfer_sync(Read)` 直写本地显存，发送 `pd_pull_done`。
+- P 侧 `NotifyListener` 轮询 `get_notifies`，释放 pin。
+- 只有 TE 一条传输路径，不再有 store/http 后端切换。
+
+### 4.4 KV 池化
+
+新增 `kv_pool.py`、`kv_pool_worker.py`、`pool_coordinator.py`，改造 `block_manager.py`、`sequence.py`、`scheduler.py`、`llm_engine.py`：
+
+- `exists/put/get` 用 `batch_is_exist`、`batch_put_from_multi_buffers`、`batch_get_into_multi_buffers`。
+- 多段对象，顺序 `(kv, layer)`。
+- 独立 Get/Put 线程与 completion 队列。
+- 装载期间 pin block，失败降级为完整 prefill。
+- Put 失败不影响生成。
+
+### 4.5 KV 配置传递
+
+worker 只接收一份 `kv-transfer-config`，结构对齐参考仓库的 `MoRIIOConfig`。Mooncake 连接参数仍由 `MOONCAKE_CONFIG_PATH` 提供，不在 KV 配置里重复。
+
+传递方式：
+
+| 变量 | 说明 |
+| --- | --- |
+| `NANO_KV_TRANSFER_CONFIG_PATH` | 必填，指向 `kv_transfer_config.json` |
+
+也可以由启动脚本把它序列化成单行 JSON 放进 `NANO_KV_TRANSFER_CONFIG`，二选一，优先后者。
+
+示例：
+
+```json
+{
+  "kv_connector": "NanoMooncakeStoreConnector",
+  "kv_role": "kv_producer",
+  "kv_connector_extra_config": {
+    "pool": {
+      "enabled": true,
+      "ttl_s": 3600,
+      "replica_num": 1,
+      "max_batch_keys": 256,
+      "register_alignment": 2097152
+    },
+    "transfer": {
+      "notify_timeout_s": 60,
+      "pull_workers": 8,
+      "queue_size": 256
+    },
+    "prefix": {
+      "lookahead_tokens": 0,
+      "state_snapshots": "final"
+    }
+  }
+}
+```
+
+字段约定：
+
+| 字段 | 取值 | 说明 |
+| --- | --- | --- |
+| `kv_connector` | `NanoMooncakeConnector` / `NanoMooncakeStoreConnector` | 后者开启池化 |
+| `kv_role` | `kv_producer` / `kv_consumer` | P 为 producer，D 为 consumer |
+| `extra_config.pool` | 对象或省略 | 省略时不启用池化 |
+| `extra_config.transfer` | 对象或省略 | 省略时用默认值 |
+| `extra_config.prefix` | 对象或省略 | `lookahead_tokens`、`state_snapshots` |
+
+职责边界：
+
+- `kv_role` 决定 worker 是 P 还是 D，不再用 `--role` 区分。
+- 池化开关由 `kv_connector` 决定，不再有额外的布尔参数。
+- 池化参数只在 `pool` 内，TE 参数只在 `transfer` 内，避免平铺。
+- 缺失字段用默认值；未知字段报错，避免拼写错误被静默忽略。
+- Router 不需要这份配置，它从 `/internal/info` 读取布局和能力。
+
+### 4.6 删除项
+
+全新开发，以下内容直接删除：
+
+| 删除 | 原因 |
+| --- | --- |
+| `nanovllm/serving/router.py` 的 vllm-router 适配 | nanorouter 取代 |
+| `nanovllm/serving/mooncake_bootstrap.py` | 不再需要 `/query` bootstrap |
+| `nanovllm/serving/pd_transfer.py` | HTTP KV 中转删除 |
+| `nanovllm/serving/pd_mooncake.py` | manifest 对象交接改为直接交接 |
+| `nanovllm/serving/mooncake_store.py` | 能力合并进 `kv_pool.py` |
+| `--kv-store`、`--kv-transfer-backend`、`--mooncake-*`、`--role` 等参数 | 由 `kv-transfer-config` 和 `MOONCAKE_CONFIG_PATH` 取代 |
+| Python 侧 OpenAI 协议与 chat template | 由 nanorouter 承担 |
+| 旧 PD 脚本中的 HTTP/store 路径 | 不再支持 |
+
+---
+
+## 5. 关键流程
+
+### 5.1 普通请求
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as nanorouter
+    participant W as worker
+    C->>R: POST /v1/completions
+    R->>R: tokenize
+    R->>R: prefix match
+    R->>W: /internal/generate
+    W-->>R: token 事件
+    R-->>C: SSE / JSON
+```
+
+### 5.2 池化写入
+
+```mermaid
+sequenceDiagram
+    participant E as Engine
+    participant W as PoolWorker
+    participant BM as BlockManager
+    participant M as Mooncake
+    E->>BM: pin_blocks
+    E->>W: submit PutTask
+    W->>W: wait kv_write_done
+    W->>M: batch_put_from_multi_buffers
+    M-->>W: results
+    W-->>E: PutCompletion
+    E->>BM: unpin_blocks
+```
+
+### 5.3 TE Pull
+
+```mermaid
+sequenceDiagram
+    participant R as nanorouter
+    participant P as Prefill
+    participant D as Decode
+    R->>P: generate + prefix_match
+    P->>P: pin block
+    P-->>R: kv_transfer_params
+    R->>D: generate + kv_transfer_params
+    D->>P: TE Read
+    D->>P: TransferNotify
+    P->>P: unpin
+```
+
+---
+
+## 6. 实施阶段
+
+| 阶段 | 内容 | 验收 |
+| --- | --- | --- |
+| A0 | `nanorouter/` 骨架、配置、tokenizer、chat template | token IDs 与 Python 一致 |
+| A1 | worker 注册、健康、断路器、inflight、普通代理 | 杀掉 worker 后不再派发 |
+| A2 | native FFI、链式哈希、PrefixPlan | Rust key 与 Python 一致；查询结果一致 |
+| A3 | prefix_aware、P/D 编排、SSE、usage | 相同前缀第二次命中；P/D 通过 |
+| B0 | `layout.py`、内部 API、`kv-transfer-config` 解析 | Router 能发现布局；配置错误拒绝启动 |
+| B1 | TE 注册、handoff、D Pull、Notify | D 直拉成功；P 收到 notify 后才释放 |
+| B2 | 池化客户端、异步 Get/Put、pin/unpin、调度状态 | 第二次相同前缀命中池化；无 pin 泄漏 |
+| C | A+B 联调、脚本、文档 | 新路径端到端通过 |
+
+依赖：
+
+```text
+A0 -> A1 -> A2 -> A3
+B0 -> B1
+B0 -> B2
+A1 + B0 -> 普通请求联调
+A3 + B0 + B1 -> PD 联调
+B2 -> 池化联调
+```
+
+---
+
+## 7. 决策
+
+### 已确认
+
+| 决策 | 结论 |
+| --- | --- |
+| Router | 自研 `nanorouter/`，纯 Rust |
+| 历史兼容 | 不考虑，删除旧实现 |
+| 查询后端 | Mooncake native 批量，无 HTTP 兜底 |
+| Mooncake 配置 | 只认 `MOONCAKE_CONFIG_PATH` |
+| worker KV 配置 | 一份 `kv-transfer-config`，结构对齐参考仓库 |
+| KV 传输 | 只走 TE，D Pull |
+| KV 布局 | 多段对象（`2×L` 平面） |
+| 键格式 | `nano:kv:v1:{scope}:{hash}` |
+| P/D 交接 | 响应直接带 `kv_transfer_params`，不落对象存储 |
+
+### 待确认
+
+**决策 1：TE 协议**
+
+建议 A3 优先在 `mooncake.json` 配置 `protocol: "ascend"`；不可用时退 `tcp` 做功能验证。需要目标机器的 Mooncake 版本和 TE 能力确认。
+
+**决策 2：tokenizer 覆盖范围**
+
+建议首期只支持 `tokenizer.json` + 文本 chat template，不支持多模态和工具调用模板。
+
+**决策 3：Qwen3.5 状态策略**
+
+建议默认 `state_snapshots: "final"`。该模式下 Qwen3.5 只能复用完整 prompt 边界；要支持任意 block 前缀复用，需要改成 `"block"` 并接受每边界约 20 MiB 的存储成本。全 attention 模型不受影响。
+
+---
+
+## 8. 风险与应对
+
+| 风险 | 影响 | 应对 |
+| --- | --- | --- |
+| Rust tokenizer 与 Python 不一致 | key 不同、输出偏移 | 对拍测试 + CI 门禁 |
+| chat template 结构变化 | chat 请求失败 | 启动解析，失败即退出 |
+| C API 版本/符号不匹配 | 无法查询 | 启动 `dlsym` 校验 |
+| tenant 不被 C API 支持 | 隔离失效 | 探测扩展符号；否则 scope 隔离并验证 |
+| native 调用阻塞 | 吞吐受限 | `spawn_blocking` + 信号量 + 分批 |
+| 布局漂移 | 读到错误 KV | 启动校验 fingerprint |
+| P block 提前释放 | D 读脏数据 | pin + notify + 超时 |
+| 多段对象成本 | 池化收益下降 | 平面合并、批量、限制单批 |
+| 交接响应丢失 | 请求失败 | 重试重新 prefill；P 超时释放 |
+
+---
+
+## 9. 验收清单
+
+- token IDs 与 Python 完全一致。
+- Rust 前缀 key 与 Python 完全一致。
+- native 查询结果与 Python `batch_is_exist` 一致。
+- 相同前缀第二次请求 `prefix_hit_blocks > 0`，`resume_position` 正确。
+- 杀掉 worker 后断路器打开，不再派发。
+- P/D 端到端通过，usage 与 finish_reason 正确。
+- TE 直拉成功，P 收到 notify 后才释放 block。
+- 池化 Get/Put 零拷贝，失败降级为 miss。
+- 无 block 泄漏、无 pin 泄漏、无悬挂任务。
+- 跨租户同 key 不可见。
+
+---
+
+## 10. 参考文件
+
+| 主题 | 路径 |
+| --- | --- |
+| native C API 封装 | `../torch_tutorial/mooncake_demo/rust_match/src/native.rs` |
+| native 性能对比 | `../torch_tutorial/mooncake_demo/rust_match/BENCHMARK.md` |
+| Router 前缀查询参考 | `../cann-deepinfer-recipe/router/src/backend/prefix_store.rs` |
+| 前缀契约 | `../cann-deepinfer-recipe/docs/modules/kv-cache-pooling/REQ-KVP-02-prefix-matcher.md` |
+| native 查询与 tenant 限制 | `../cann-deepinfer-recipe/docs/architecture/pd-integration-20261125/20261126-12-serving-cli-rfc.md` |
+| `kv-transfer-config` 结构 | `../cann-deepinfer-recipe/DeepInfer/deepinfer/kv_cache/transfer/config.py` |
+| `MOONCAKE_CONFIG_PATH` 契约 | `../cann-deepinfer-recipe/docs/modules/kv-cache-pooling/REQ-KVP-01-mooncake-store-init.md` |
+| TE 单例与注册 | `../cann-deepinfer-recipe/DeepInfer/deepinfer/kv_cache/transfer/engine.py`、`backends/mooncake/te.py`、`registry.py` |
+| D 侧 Pull 与 Notify | `../cann-deepinfer-recipe/DeepInfer/deepinfer/kv_cache/transfer/backends/mooncake/pull_worker.py`、`notify.py` |
+| 池化后端与线程 | `../cann-deepinfer-recipe/DeepInfer/deepinfer/kv_cache/pool/backends/mooncake.py`、`worker.py` |

@@ -366,10 +366,10 @@ class PoolLoadTests(RuntimeTestBase):
         runtime, engine, client, worker, _ = self.build(
             role="kv_consumer", pool=True
         )
-        token_ids = list(range(10))
+        token_ids = list(range(13))
         hashes = runtime.prefix.block_hashes(token_ids)[:2]
         client.get_result = [True, True]
-        client.put_result = [True, True]
+        client.put_result = [True, True, True]
 
         result = runtime.prefill(
             token_ids,
@@ -381,6 +381,7 @@ class PoolLoadTests(RuntimeTestBase):
         self.assertEqual(result["prefix_blocks"], 2)
         self.assertEqual(result["prefix_tokens"], 8)
         self.assertEqual(len(worker.tasks), 1)
+        self.assertEqual(len(worker.tasks[0].items), 3)
         self.assertEqual(worker.tasks[0].seq_id, result["seq_id"])
         self.assertEqual(engine.held_count(), 1)
 
@@ -560,11 +561,12 @@ class StatePoolTests(RuntimeTestBase):
 
     def test_pool_put_includes_final_state_item(self):
         runtime, engine, client, worker = self._state_runtime()
-        token_ids = list(range(9))
+        token_ids = list(range(13))
         hashes = runtime.prefix.block_hashes(token_ids)[:2]
-        state_key = runtime.prefix.state_key(hashes[-1])
+        full_hashes = runtime.prefix.block_hashes(token_ids)
+        state_key = runtime.prefix.state_key(full_hashes[-1])
         client.get_result = [True, True, True]
-        client.put_result = [True, True, True]
+        client.put_result = [True, True, True, True]
 
         runtime.prefill(
             token_ids,
@@ -579,7 +581,7 @@ class StatePoolTests(RuntimeTestBase):
 
         self.assertEqual(len(worker.tasks), 1)
         items = worker.tasks[0].items
-        self.assertEqual(len(items), 3)
+        self.assertEqual(len(items), 4)
         self.assertEqual(items[-1].key, state_key)
         self.assertEqual(len(items[-1].segments), 2)
 

@@ -311,6 +311,10 @@ class WorkerRuntime:
         self._requests: dict[str, int] = {}
         self._state_snapshots = str(self.kv_config.prefix.state_snapshots)
         self._snapshot_slots: dict[str, list[int]] = {}
+        # Last observed completion tokens per sequence. Several HTTP handlers
+        # share one engine step; a handler that did not issue the step can
+        # still report the newest update instead of ending the stream early.
+        self._last_updates: dict[int, tuple[list[int], bool]] = {}
         # Serializes every engine, scheduler and block-manager touch. Prefill
         # and decode run in the HTTP thread pool, and the maintenance loop
         # drains completions from its own thread.
@@ -778,20 +782,33 @@ class WorkerRuntime:
                     handoff.remote_state_id,
                 )
             if self.pool_enabled:
-                self._retain_hold(seq_id, "pool")
-                if snapshots:
-                    accepted = self._submit_snapshot_puts(seq_id, snapshots)
-                else:
-                    accepted = self._submit_pool_puts(seq_id)
-                if not accepted:
-                    self._release_hold(seq_id, "pool")
-                else:
+                new_tokens = len(token_ids) - (
+                    payload["num_tokens"] if payload is not None else 0
+                )
+                if (
+                    payload is not None
+                    and not snapshots
+                    and new_tokens < self.layout.block_size
+                ):
                     LOGGER.info(
-                        "KV pool put submitted: seq=%s tasks=%d snapshots=%d",
-                        seq_id,
-                        len(accepted),
-                        len(snapshots),
+                        "KV pool put skipped: prefix already covers every "
+                        "complete block"
                     )
+                else:
+                    self._retain_hold(seq_id, "pool")
+                    if snapshots:
+                        accepted = self._submit_snapshot_puts(seq_id, snapshots)
+                    else:
+                        accepted = self._submit_pool_puts(seq_id)
+                    if not accepted:
+                        self._release_hold(seq_id, "pool")
+                    else:
+                        LOGGER.info(
+                            "KV pool put submitted: seq=%s tasks=%d snapshots=%d",
+                            seq_id,
+                            len(accepted),
+                            len(snapshots),
+                        )
         finally:
             self._release_hold(seq_id, "prefill")
         return result
@@ -1111,6 +1128,8 @@ class WorkerRuntime:
                 yield event
         finally:
             self._requests.pop(request_id, None)
+            if seq_id is not None:
+                self._last_updates.pop(int(seq_id), None)
             if not finished and seq_id is not None:
                 self._safe_abort(int(seq_id))
 
@@ -1131,6 +1150,12 @@ class WorkerRuntime:
             for update in updates:
                 if int(update[0]) == seq_id:
                     found = (list(update[1]), bool(update[2]))
+            if found is None:
+                cached = self._last_updates.get(seq_id)
+                if cached is not None:
+                    cached_tokens, cached_finished = cached
+                    if cached_finished or len(cached_tokens) > len(tokens):
+                        found = (list(cached_tokens), cached_finished)
             if found is None:
                 if not self._sequence_alive(seq_id):
                     text = self._decode_text(tokens)
@@ -1182,6 +1207,9 @@ class WorkerRuntime:
         if callable(has_work) and not has_work():
             return []
         updates, _ = self.engine.step_updates()
+        for update in updates:
+            seq_id, token_ids, finished = update
+            self._last_updates[int(seq_id)] = (list(token_ids), bool(finished))
         return list(updates)
 
     def _sequence_alive(self, seq_id: int) -> bool:

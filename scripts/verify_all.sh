@@ -33,6 +33,7 @@ FILES=(
   scripts/verify_nanorouter_prefix_match.py
   scripts/probe_te_register.py
   scripts/inspect_pool_keys.py
+  scripts/loadtest_npu_2p.py
   tests/test_layout.py
   tests/test_kv_transfer_config.py
   tests/test_prefix_key_parity.py

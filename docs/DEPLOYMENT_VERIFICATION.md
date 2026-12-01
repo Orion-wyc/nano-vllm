@@ -2,7 +2,7 @@
 
 ## 1. 当前状态
 
-本次交付完成了设计文档中 nanorouter、worker 内部 API、TE 传输和 KV 池化的模块与引擎接驳。协议、选路、健康检查、断路器、P/D 交接和池化读写都有单元或集成测试。真实模型 + 真实 Mooncake TE 的 NPU 端到端仍待补。
+本次交付完成了设计文档中 nanorouter、worker 内部 API、TE 传输和 KV 池化的模块与引擎接驳。真实 Qwen3.5-0.8B 在 2P A3 上跑通了 Regular、TE P/D、池化命中和并发压测。
 
 | 能力 | 状态 | 位置 |
 | --- | --- | --- |
@@ -24,6 +24,9 @@
 | 引擎接驳与 worker runtime | 已实现 | `worker_runtime.py`、`engine/llm_engine.py`、`engine/block_manager.py` |
 | 部署前置检查 | 已实现 | `scripts/verify_nanorouter_prereq.py` |
 | 2P A3 Regular 真实模型端到端 | 已验证 | `scripts/verify_npu_2p_regular.sh` |
+| 2P A3 TE P/D 真实模型端到端 | 已验证 | `scripts/verify_npu_2p_pd.sh` |
+| 2P A3 池化命中与输出一致 | 已验证 | `scripts/verify_npu_2p_pool.sh` |
+| 2P A3 并发压测、TTFT/TPOT、命中率 | 已验证 | `scripts/verify_npu_2p_load.sh` |
 
 ## 2. 环境准备
 
@@ -161,7 +164,7 @@ export NANO_KV_TRANSFER_CONFIG='{"kv_connector":"NanoMooncakeStoreConnector",...
     },
     "prefix": {
       "lookahead_tokens": 0,
-      "state_snapshots": "final"
+      "state_snapshots": "block"
     }
   }
 }
@@ -173,7 +176,7 @@ export NANO_KV_TRANSFER_CONFIG='{"kv_connector":"NanoMooncakeStoreConnector",...
 | `kv_role` | `kv_producer`（P）/ `kv_consumer`（D） |
 | `extra_config.pool` | 省略时不启用池化 |
 | `extra_config.transfer` | 省略时使用默认值 |
-| `extra_config.prefix` | `lookahead_tokens`、`state_snapshots` |
+| `extra_config.prefix` | `lookahead_tokens`、`state_snapshots`；Qwen3.5 多 block 复用必须用 `block` |
 
 未知字段会直接报错，避免拼写错误被忽略。
 
@@ -200,35 +203,66 @@ cargo build --bin store_probe
 
 ## 6. 部署拓扑
 
-目标拓扑：
+Regular：
+
+```text
+client -> nanorouter :8080 -> regular worker(s)
+                         `-> mooncake master
+```
+
+P/D + 池化：
 
 ```text
 client
   |
 nanorouter :8080
-  |-- prefill worker :8101
-  |-- decode worker  :8102
+  |-- prefill worker :8101  --+
+  |-- decode worker  :8102  <-+ TE Pull
   `-- mooncake master :50051
 ```
 
-当前阶段可以启动的部分：
-
-1. master。
-2. nanorouter 启动自检（不含 HTTP 路由）。
-
-启动自检需要 tokenizer、worker 列表和 Mooncake 配置：
+启动 master：
 
 ```bash
-cd nanorouter
-cargo run --release -- \
-  --model Qwen3-0.6B \
-  --workers http://127.0.0.1:8000 \
-  --tokenizer /path/to/Qwen3-0.6B \
-  --mooncake-config /path/to/mooncake.json \
-  --mooncake-library "$PWD/../.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so"
+.venv/bin/mooncake_master --rpc_port=50051 --metrics_port=9003
 ```
 
-启动自检会打印配置、tokenizer、Mooncake 连接结果。HTTP 监听、worker 探活和请求转发要在后续阶段完成后才可用。
+启动 P/D worker（P 为 producer，D 为 consumer）：
+
+```bash
+# prefill
+MOONCAKE_CONFIG_PATH=/path/to/mooncake-p.json \
+  .venv/bin/python scripts/run_internal_worker.py \
+  --model /path/to/model --host 0.0.0.0 --port 8101 \
+  --role prefill --device-id 0 --worker-id prefill-0 \
+  --kv-transfer-config /path/to/kv-p.json \
+  --max-num-seqs 32 --max-model-len 4096 --max-num-batched-tokens 8192
+
+# decode
+MOONCAKE_CONFIG_PATH=/path/to/mooncake-d.json \
+  .venv/bin/python scripts/run_internal_worker.py \
+  --model /path/to/model --host 0.0.0.0 --port 8102 \
+  --role decode --device-id 1 --worker-id decode-0 \
+  --kv-transfer-config /path/to/kv-d.json \
+  --max-num-seqs 32 --max-model-len 4096 --max-num-batched-tokens 8192
+```
+
+启动 router：
+
+```bash
+.npu-bin/nanorouter \
+  --listen 0.0.0.0:8080 \
+  --mode pd \
+  --model /path/to/model \
+  --prefill http://127.0.0.1:8101 \
+  --decode http://127.0.0.1:8102 \
+  --tokenizer /path/to/model \
+  --policy prefix_aware \
+  --mooncake-config /path/to/mooncake-router.json \
+  --mooncake-library "$PWD/.venv/lib/python3.12/site-packages/mooncake/libmooncake_store.so"
+```
+
+`/health` 返回 worker 健康状态，`/stats` 返回前缀查询和命中计数，`/v1/completions` 与 `/v1/chat/completions` 提供 OpenAI 协议。
 
 ## 7. 验证
 
@@ -240,7 +274,7 @@ cargo run --release -- \
 
 脚本依次执行：
 
-- Python 契约测试
+- Python 全量测试
 - ruff
 - cargo fmt / clippy / test
 - 前置检查
@@ -250,10 +284,10 @@ cargo run --release -- \
 最近一次运行的输出摘要：
 
 ```text
-201 passed, 11 subtests passed
+205 passed, 11 subtests passed
 All checks passed
-101 passed; 0 failed; 1 ignored
-14 passed (router integration)
+109 passed; 0 failed; 1 ignored
+15 passed (router integration)
 prerequisite: 10 passed, 1 warned, 0 failed
 native query: hits=[True, False]
 prefix match: full hit / partial hit / state miss / no state all pass
@@ -307,10 +341,10 @@ ALL CHECKS PASSED
 
 | 层级 | 命令 | 结果 |
 | --- | --- | --- |
-| Python 测试 | `pytest -q` | 201 passed，11 subtests |
+| Python 测试 | `pytest -q` | 205 passed，11 subtests |
 | Python 风格 | `ruff check <新增模块>` | 通过 |
-| Rust 单测 | `cargo test` | 101 passed，1 ignored |
-| Rust 集成 | `cargo test --test router` | 14 passed |
+| Rust 单测 | `cargo test` | 109 passed，1 ignored |
+| Rust 集成 | `cargo test --test router` | 15 passed |
 | Rust 风格 | `cargo fmt --check` / `cargo clippy --all-targets` | 通过 |
 | 跨语言 key | `tests/test_prefix_key_parity.py` | 与 Rust fixture 一致 |
 | 原生查询 | `scripts/verify_nanorouter_native_query.py` | `[True, False]` |
@@ -375,7 +409,7 @@ python3 "$NPU_DEV" run \
 ```text
 npu_available True
 device_count 2
-201 passed, 11 subtests passed
+205 passed, 11 subtests passed
 native query: hits=[True, False]
 prefix match: all six scenarios ok
 NPU CHECKS PASSED
@@ -387,7 +421,7 @@ NPU CHECKS PASSED
 - Mooncake 0.3.14 wheel 的 `libmooncake_store.so` 可被 Rust `dlopen` 客户端加载。
 - Python 写入、Rust 批量查询在前缀匹配场景下一致。
 
-注意：远端验证覆盖的是 Python 测试、原生查询和前缀匹配。
+注意：本节覆盖 Python 测试、原生查询和前缀匹配；真实模型 P/D、池化和压测见 7.9–7.11。
 
 ### 7.8 2P A3 Regular 端到端
 
@@ -432,7 +466,143 @@ data: [DONE]
 - nanorouter 完成 worker 探活、Regular 选路、非流式 completion 和流式 chat。
 - chat template 的 `content.startswith/endswith` 已通过 minijinja 兼容改写。
 
-真实模型 + 真实 Mooncake TE 的 P/D 与池化数据面仍需单独联调。
+### 7.9 2P A3 TE P/D 端到端
+
+脚本：`scripts/verify_npu_2p_pd.sh`。
+
+拓扑：
+
+```text
+prefill worker (device 0, :18201)  --TE pull-->  decode worker (device 1, :18202)
+                         \---------------- nanorouter :18081 ---------------/
+                                   mooncake master
+```
+
+执行：
+
+```bash
+python3 "$NPU_DEV" run \
+  --env-file /home/developer/Ascend/cann-9.3.0/set_env.sh \
+  -- bash -lc './scripts/verify_npu_2p_pd.sh'
+```
+
+最近一次结果：
+
+```text
+prefill role=prefill  capabilities={'pool': False, 'transfer_engine': True}
+decode  role=decode   capabilities={'pool': False, 'transfer_engine': True}
+http_code=200
+completion_text ' The quick brown fox jumps over the lazy'
+finish_reason length
+usage {'completion_tokens': 8, 'prompt_tokens': 312, 'total_tokens': 320}
+data: {"choices":[{"delta":{"content":" three"},...}]}
+data: [DONE]
+TE handoff: blocks=2
+TE pull complete: blocks=2 bytes=25829376
+TE notify released transfers: ['xfer-...']
+2P PD CHECKS PASSED
+```
+
+关键点：
+
+- TE 使用 `protocol: "ascend"`，D 直接 Pull P 的 HBM KV 与 recurrent state。
+- 注册时整块注册 KV tensor，并把小的 state tensor 合并到 2 MiB 对齐区间；逐平面注册会触发 `rtsIpcMemGetExportKey` 失败。
+- P 在收到 `pd_pull_done` notify 后才释放 held blocks；超时路径也会释放。
+- 非流式 completion 和流式 chat 都经过同一个 P/D 两阶段路径。
+
+### 7.10 2P A3 池化命中
+
+脚本：`scripts/verify_npu_2p_pool.sh`。
+
+配置要点：
+
+```json
+{
+  "kv_connector": "NanoMooncakeStoreConnector",
+  "kv_role": "kv_producer",
+  "kv_connector_extra_config": {
+    "pool": {"enabled": true, "max_batch_keys": 256},
+    "prefix": {"lookahead_tokens": 0, "state_snapshots": "block"}
+  }
+}
+```
+
+验证流程：
+
+1. P 处理 600 token 的 prompt，按 block 边界导出 KV 和 state，写入经典 Mooncake Store。
+2. 用 `scripts/inspect_pool_keys.py` 确认 router 计算出的 KV/state key 都存在。
+3. 同一 prompt 再请求一次，router 原生查询命中 2 个 block，P 只 prefill 剩余 88 token。
+4. 两次请求 `temperature=0`，输出文本完全一致。
+
+最近一次结果：
+
+```text
+KV pool put submitted: seq=1 tasks=1 snapshots=2
+KV pool put complete: seq=1 success=True
+kv [True, True]
+state [True, True]
+KV pool hit: blocks=2 tokens=512 state=True
+KV pool prefill: prefix_tokens=512 remaining=88
+first  text= ' and the fishing boats returned one by one' usage= {'completion_tokens': 8, 'prompt_tokens': 600}
+second text= ' and the fishing boats returned one by one' usage= {'completion_tokens': 8, 'prompt_tokens': 600}
+2P POOL CHECKS PASSED
+```
+
+`state_snapshots` 必须是 `block` 才能让 Qwen3.5 的多 block 前缀复用生效：`final` 只在最后一个完整 block 上写 state，matcher 无法得到连续的 state 边界。池化 put 还会把对象固定在写入端自己的 segment 上，避免被分配到只读 router 的 TCP segment 后出现 `TRANSFER_FAIL (-800)`。
+
+### 7.11 2P A3 并发压测
+
+脚本：`scripts/verify_npu_2p_load.sh`，压测客户端是 `scripts/loadtest_npu_2p.py`。
+
+部署参数：
+
+```text
+max_model_len        4096
+max_num_seqs         32
+max_num_batched      8192
+gpu_memory_utilization 0.40
+P/D workers          device 0 / device 1
+并发                 8
+请求数               40
+max_tokens           32
+```
+
+请求分布：
+
+- 20 个 medium：1024 token 共享前缀 + 128 token 独立后缀。
+- 12 个 long：2048 token 共享前缀 + 128 token 独立后缀。
+- 8 个 short：96 token 独立 prompt，不命中前缀。
+
+最近一次结果：
+
+| 家族 | 数量 | TTFT p50 | TTFT p95 | TPOT p50 | TPOT p95 | 总延迟 p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| long | 12 | 1494 ms | 3004 ms | 87 ms | 107 ms | 4114 ms |
+| medium | 20 | 1671 ms | 2444 ms | 84 ms | 104 ms | 4098 ms |
+| short | 8 | 1844 ms | 2500 ms | 89 ms | 102 ms | 4132 ms |
+| 全部 | 40 | 1590 ms | 2711 ms | 84 ms | 107 ms | 4110 ms |
+
+```text
+ok=40 failed=0
+finish_reasons={'length': 40}
+token_counts=[32, 32, ..., 32]
+wall=21.1 s throughput=1.90 req/s
+prefix queries=40 hit_requests=32 hit_blocks=176 hit_tokens=45056 hit_rate=0.80
+prefill_pool_hits=32 prefill_pool_misses=0
+```
+
+单并发基线（8 个请求、concurrency 1、32 token）：
+
+```text
+TTFT p50 475 ms, TPOT p50 53 ms, 总延迟 p50 2133 ms
+```
+
+解读：
+
+- 命中率 0.80 与请求分布一致：32 个共享前缀请求全部命中，8 个 short 不命中。
+- TTFT 包含 router 查询、P prefill、TE Pull 和 D 首 token；并发 8 时 P 和 D 各只有一个进程，prefill 与 pull 排队，TTFT 从 475 ms 升到约 1.6 s。
+- TPOT 从 53 ms 升到约 84 ms，说明 D 的 decode 有批处理收益，没有随并发线性恶化。
+- 这批数字是单 P + 单 D 的粗略数据，用于验证链路和回归，不是生产容量结论。
 
 ## 8. 故障排查
 
@@ -449,18 +619,25 @@ data: [DONE]
 
 ## 9. 已知限制
 
-- 真实模型 + 真实 Mooncake TE 的 P/D 交接尚未在 NPU 上跑通；`te_worker.py` 和 `worker_runtime.py` 的路径由 FakeTE 单元测试覆盖。
-- 真实 Mooncake Store 的池化 Get/Put 尚未接真实 KV 数据做端到端；`kv_pool.py` 和 `pool_coordinator.py` 由 FakeStore 测试覆盖。
-- nanorouter 的 HTTP 与 P/D 路径使用 mock worker 测试，尚未接真实 `nanovllm` 模型进程。
+- `state_snapshots: "block"` 会在每个 block 边界导出并保存 recurrent state，因此 Qwen3.5 的长 prompt 预热会更慢，state 对象也占空间；`final` 模式只能覆盖单个完整 block，无法满足多 block 复用。
+- 开启 block snapshot 时，prefill 被强制按一个 block 一步执行，以触发每个边界回调；这会牺牲一部分 prefill 吞吐。
+- P 和 D 的 `max_num_seqs` 必须一致：layout fingerprint 包含 state slot 数，不一致会在 D 侧指纹校验失败。
+- 池化 put 固定在写入端自己的 segment 上；写入 worker 退出后对象不可见，经典 Store 的生命周期约束仍然成立。
+- 池化的 `ttl_s` 和 `register_alignment` 还没有透传到 Store；当前只设置 `replica_num=1` 和 writer 放置偏好。
+- TTFT/TPOT 是单个 P + 单个 D 的粗略数据，包含队列等待；多 P/多 D 的扩展性尚未测量。
 - `health_check()` 不能证明 master 可达，master 不可达时 `setup` 会重试多次；部署时必须以 master 先启动为前提。
 - tokenizer 对拍目前使用固定向量和小词表，尚未覆盖 200 条真实模型 prompt。
 - `tenant_id` 在经典客户端中不生效，多租户需要 Store-RS 或 scope 隔离。
-- 池化的 `replica_num`、`ttl_s`、`register_alignment` 尚未全部透传到 Mooncake；当前数据面只使用 `max_batch_keys` 和对齐检查。
 - `npu-dev` 同步配置排除了 `nanorouter/target`，远端使用 `.npu-bin` 中预编译的 aarch64 探针；新增 Rust 代码需要在本地重新构建并更新 `.npu-bin`。
 
 ## 10. 提交记录
 
 ```text
+026ec1a fix(serving): keep concurrent decode streams on the final update
+308ff5a fix(serving): keep pool writes on the writer segment
+f26f4b2 feat(nanorouter): expose prefix stats and per-request plan debug
+777331f fix(serving): register aligned KV memory and snapshot every block
+a585504 feat(nanorouter): configure the router with command-line flags
 981897d feat(nanorouter): support Qwen chat templates and 2P worker launch
 c510477 test: add NPU remote verification and environment overrides
 ffe93a3 feat(serving): wire TE and KV pooling into the engine
@@ -479,10 +656,10 @@ fb5d986 feat(serving): add KV layout and kv-transfer-config contracts
 
 ## 11. 下一步
 
-Regular 2P 已完成真实模型验证。剩余工作集中在 P/D 和池化：
+P/D、TE 传输、池化命中和并发压测已在 2P A3 跑通。后续工作：
 
-1. 在 NPU 上用 Qwen3.5-0.8B 跑真实 P/D：P 注册 KV，D 通过 TE Pull，确认 notify 释放。
-2. 用第二次相同前缀请求验证真实池化命中，观察 prefill token 数下降。
-3. 启动 nanorouter + 两个真实 P/D worker，验证前缀选路和断路器。
-4. 补真实模型 tokenizer 对拍和 200 条 prompt 的 CI 门禁。
-5. 采集前缀查询耗时、TE 字节数、Pull 等待和池化命中率指标。
+1. 补真实模型 tokenizer 对拍和 200 条 prompt 的 CI 门禁。
+2. 采集前缀查询耗时、TE 字节数、Pull 等待和池化命中率的时间序列指标。
+3. 扩展多 P / 多 D 拓扑，测量前缀选路和负载均衡下的 TTFT/TPOT。
+4. 用真实 worker 验证断路器打开、半开恢复和请求重试。
+5. 优化 block snapshot 的存储与 prefill 分块成本，评估只保留最近边界的策略。

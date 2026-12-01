@@ -23,6 +23,7 @@
 | KV 池化 Get/Put 与线程 | 已实现 | `kv_pool.py`、`kv_pool_worker.py`、`pool_coordinator.py` |
 | 引擎接驳与 worker runtime | 已实现 | `worker_runtime.py`、`engine/llm_engine.py`、`engine/block_manager.py` |
 | 部署前置检查 | 已实现 | `scripts/verify_nanorouter_prereq.py` |
+| 2P A3 Regular 真实模型端到端 | 已验证 | `scripts/verify_npu_2p_regular.sh` |
 
 ## 2. 环境准备
 
@@ -252,7 +253,7 @@ cargo run --release
 ```text
 201 passed, 11 subtests passed
 All checks passed
-100 passed; 0 failed; 1 ignored
+101 passed; 0 failed; 1 ignored
 14 passed (router integration)
 prerequisite: 10 passed, 1 warned, 0 failed
 native query: hits=[True, False]
@@ -308,7 +309,7 @@ MOONCAKE_CONFIG_PATH=/path/to/mooncake.json \
 | --- | --- | --- |
 | Python 测试 | `pytest -q` | 201 passed，11 subtests |
 | Python 风格 | `ruff check <新增模块>` | 通过 |
-| Rust 单测 | `cargo test` | 100 passed，1 ignored |
+| Rust 单测 | `cargo test` | 101 passed，1 ignored |
 | Rust 集成 | `cargo test --test router` | 14 passed |
 | Rust 风格 | `cargo fmt --check` / `cargo clippy --all-targets` | 通过 |
 | 跨语言 key | `tests/test_prefix_key_parity.py` | 与 Rust fixture 一致 |
@@ -386,7 +387,52 @@ NPU CHECKS PASSED
 - Mooncake 0.3.14 wheel 的 `libmooncake_store.so` 可被 Rust `dlopen` 客户端加载。
 - Python 写入、Rust 批量查询在前缀匹配场景下一致。
 
-注意：远端验证覆盖的是 Python 测试、原生查询和前缀匹配。真实模型 + 真实 Mooncake TE 的 P/D 与池化数据面仍需单独联调。
+注意：远端验证覆盖的是 Python 测试、原生查询和前缀匹配。
+
+### 7.8 2P A3 Regular 端到端
+
+脚本：`scripts/verify_npu_2p_regular.sh`。
+
+拓扑：
+
+```text
+worker regular-0 (device 0, :18101)
+worker regular-1 (device 1, :18102)
+              |
+        nanorouter :18080
+              |
+        mooncake master
+```
+
+执行：
+
+```bash
+python3 "$NPU_DEV" run \
+  --env-file /home/developer/Ascend/cann-9.3.0/set_env.sh \
+  -- bash -lc './scripts/verify_npu_2p_regular.sh'
+```
+
+最近一次结果：
+
+```text
+curl_status=0 http_code=200
+completion_text ',\n\nI am working with a Python'
+finish_reason length
+usage {'completion_tokens': 8, 'prompt_tokens': 1, 'total_tokens': 9}
+data: {"choices":[{"delta":{"content":" How"},...}]}
+data: {"choices":[{"delta":{"content":" can"},"finish_reason":"length",...}]}
+data: [DONE]
+2P REGULAR CHECKS PASSED
+```
+
+验证内容：
+
+- 两个 worker 分别在 device 0/1 加载 Qwen3.5-0.8B。
+- 两个 worker 上报相同的 scope 和 fingerprint。
+- nanorouter 完成 worker 探活、Regular 选路、非流式 completion 和流式 chat。
+- chat template 的 `content.startswith/endswith` 已通过 minijinja 兼容改写。
+
+真实模型 + 真实 Mooncake TE 的 P/D 与池化数据面仍需单独联调。
 
 ## 8. 故障排查
 
@@ -415,6 +461,7 @@ NPU CHECKS PASSED
 ## 10. 提交记录
 
 ```text
+981897d feat(nanorouter): support Qwen chat templates and 2P worker launch
 c510477 test: add NPU remote verification and environment overrides
 ffe93a3 feat(serving): wire TE and KV pooling into the engine
 23d1432 feat(serving): add KV pooling data plane
@@ -432,8 +479,10 @@ fb5d986 feat(serving): add KV layout and kv-transfer-config contracts
 
 ## 11. 下一步
 
+Regular 2P 已完成真实模型验证。剩余工作集中在 P/D 和池化：
+
 1. 在 NPU 上用 Qwen3.5-0.8B 跑真实 P/D：P 注册 KV，D 通过 TE Pull，确认 notify 释放。
 2. 用第二次相同前缀请求验证真实池化命中，观察 prefill token 数下降。
-3. 启动 nanorouter + 两个真实 worker，验证 Regular、P/D、前缀选路和断路器。
+3. 启动 nanorouter + 两个真实 P/D worker，验证前缀选路和断路器。
 4. 补真实模型 tokenizer 对拍和 200 条 prompt 的 CI 门禁。
 5. 采集前缀查询耗时、TE 字节数、Pull 等待和池化命中率指标。

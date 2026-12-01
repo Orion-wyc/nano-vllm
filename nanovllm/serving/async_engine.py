@@ -251,8 +251,19 @@ class AsyncLLMEngine:
             state.token_ids = token_ids
             if is_finished:
                 state.finished = True
-                state.finish_reason = "length"
-                event = self._build_event(state, token_ids, text, delta_text, True, "length")
+                state.finish_reason = (
+                    "stop"
+                    if token_ids and token_ids[-1] == self.engine.config.eos
+                    else "length"
+                )
+                event = self._build_event(
+                    state,
+                    token_ids,
+                    text,
+                    delta_text,
+                    True,
+                    state.finish_reason,
+                )
                 self._emit(state, event)
                 self._remove_active(state)
             else:

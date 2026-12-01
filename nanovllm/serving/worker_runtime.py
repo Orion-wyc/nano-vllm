@@ -47,7 +47,7 @@ from nanovllm.serving.kv_pool_worker import (
     KVPoolWorker,
     PoolPutTask,
 )
-from nanovllm.serving.kv_registry import LiveKVRegistry
+from nanovllm.serving.kv_registry import LiveKVRegistry, merge_registration_segments
 from nanovllm.serving.kv_transfer_config import (
     STORE_CONNECTOR,
     KVTransferConfig,
@@ -309,6 +309,8 @@ class WorkerRuntime:
         self._pinned_by_sequence: dict[int, list[tuple[int, ...]]] = {}
         self._te_seq_by_blocks: dict[tuple[int, ...], int] = {}
         self._requests: dict[str, int] = {}
+        self._state_snapshots = str(self.kv_config.prefix.state_snapshots)
+        self._snapshot_slots: dict[str, list[int]] = {}
         # Serializes every engine, scheduler and block-manager touch. Prefill
         # and decode run in the HTTP thread pool, and the maintenance loop
         # drains completions from its own thread.
@@ -351,21 +353,12 @@ class WorkerRuntime:
         kv_cache = self._kv_cache()
         if not isinstance(kv_cache, torch.Tensor):
             return ()
-        base = int(kv_cache.data_ptr())
-        segments = []
-        for kv in range(2):
-            for layer in range(self.layout.num_kv_layers):
-                segments.append(
-                    (
-                        base
-                        + kv * self.layout.kv_stride
-                        + layer * self.layout.layer_stride,
-                        self.layout.layer_stride,
-                    )
-                )
+        # Register the whole KV tensor once: Ascend HIXL needs the allocation
+        # base, and per-plane offsets are not guaranteed to be aligned.
+        raw = [(int(kv_cache.data_ptr()), int(kv_cache.nbytes))]
         for tensor in self._state_tensors().values():
-            segments.append((int(tensor.data_ptr()), int(tensor.nbytes)))
-        return tuple(segments)
+            raw.append((int(tensor.data_ptr()), int(tensor.nbytes)))
+        return merge_registration_segments(raw)
 
     def _kv_cache(self) -> Any:
         runner = getattr(self.engine, "model_runner", None)
@@ -509,9 +502,21 @@ class WorkerRuntime:
         return set(self._holds.get(int(seq_id), ()))
 
     def _on_put_complete(self, completion: Any) -> None:
-        seq_id = getattr(getattr(completion, "task", None), "seq_id", None)
+        task = getattr(completion, "task", None)
+        seq_id = getattr(task, "seq_id", None)
         if seq_id is None:
             return
+        task_id = getattr(task, "task_id", None)
+        for slot in self._snapshot_slots.pop(task_id, []):
+            try:
+                self.block_manager.deallocate_state_slot(slot)
+            except (ValueError, TypeError):
+                LOGGER.debug("snapshot slot %d was already released", slot)
+        LOGGER.info(
+            "KV pool put complete: seq=%s success=%s",
+            seq_id,
+            getattr(completion, "success", None),
+        )
         self._release_hold(int(seq_id), "pool")
 
     # ------------------------------------------------------------------
@@ -552,6 +557,7 @@ class WorkerRuntime:
         if len(block_ids) != num_complete:
             return None
         hashes = self.prefix.block_hashes(prompt)[:num_complete]
+        LOGGER.info("KV pool put hashes: %s", hashes)
         items = [
             PutItem(self.prefix.kv_key(prefix_hash), self._block_segments(block_id))
             for prefix_hash, block_id in zip(hashes, block_ids)
@@ -565,7 +571,7 @@ class WorkerRuntime:
     def _build_state_put_item(
         self, seq: Any, hashes: list[str]
     ) -> PutItem | None:
-        if self.kv_config.prefix.state_snapshots == "none":
+        if self._state_snapshots in ("none", "block"):
             return None
         state_slot = int(getattr(seq, "state_slot", -1))
         if state_slot < 0 or self.layout.num_state_slots <= 0:
@@ -640,10 +646,22 @@ class WorkerRuntime:
 
         success = len(flags) == len(items) and all(bool(flag) for flag in flags)
         if not success:
+            LOGGER.info(
+                "KV pool miss: blocks=%d state=%s flags=%s",
+                num_blocks,
+                state_slot >= 0,
+                flags,
+            )
             self.block_manager.deallocate_blocks(block_ids)
             if state_slot >= 0:
                 self.block_manager.deallocate_state_slot(state_slot)
             return None
+        LOGGER.info(
+            "KV pool hit: blocks=%d tokens=%d state=%s",
+            num_blocks,
+            num_blocks * block_size,
+            state_slot >= 0,
+        )
         return {
             "num_blocks": num_blocks,
             "num_tokens": num_blocks * block_size,
@@ -676,28 +694,65 @@ class WorkerRuntime:
             validate(token_ids, sampling_params)
 
         payload = self.load_prefix_blocks(token_ids, prefix_match)
-        if payload is not None:
-            try:
+        snapshots: list[tuple[str, int, int]] = []
+        capture = self._snapshot_callback(token_ids, snapshots)
+        scheduler = getattr(self.engine, "scheduler", None)
+        saved_batch = (
+            getattr(scheduler, "max_num_batched_tokens", None)
+            if capture is not None
+            else None
+        )
+        if saved_batch is not None:
+            # Force one block per prefill step so the engine reports every
+            # block boundary to the snapshot callback.
+            scheduler.max_num_batched_tokens = min(
+                int(saved_batch), self.layout.block_size
+            )
+        try:
+            if payload is not None:
+                LOGGER.info(
+                    "KV pool prefill: prefix_tokens=%d remaining=%d",
+                    payload["num_tokens"],
+                    len(token_ids) - payload["num_tokens"],
+                )
+                try:
+                    result = self.engine.prefill_with_prefix(
+                        token_ids,
+                        sampling_params,
+                        prefix={
+                            "num_blocks": payload["num_blocks"],
+                            "num_tokens": payload["num_tokens"],
+                            "state_key": payload["state_key"],
+                        },
+                        prefix_block_ids=payload["prefix_block_ids"],
+                        prefix_state_slot=payload["state_slot"],
+                        kv_loaded=True,
+                        hold_blocks=True,
+                        on_block_complete=capture,
+                        state_snapshot=capture is not None,
+                    )
+                except BaseException:
+                    self.block_manager.deallocate_blocks(payload["prefix_block_ids"])
+                    if payload["state_slot"] >= 0:
+                        self.block_manager.deallocate_state_slot(payload["state_slot"])
+                    self._release_snapshot_slots(snapshots)
+                    raise
+            elif capture is not None:
                 result = self.engine.prefill_with_prefix(
                     token_ids,
                     sampling_params,
-                    prefix={
-                        "num_blocks": payload["num_blocks"],
-                        "num_tokens": payload["num_tokens"],
-                        "state_key": payload["state_key"],
-                    },
-                    prefix_block_ids=payload["prefix_block_ids"],
-                    prefix_state_slot=payload["state_slot"],
-                    kv_loaded=True,
+                    prefix=None,
                     hold_blocks=True,
+                    on_block_complete=capture,
+                    state_snapshot=True,
                 )
-            except BaseException:
-                self.block_manager.deallocate_blocks(payload["prefix_block_ids"])
-                if payload["state_slot"] >= 0:
-                    self.block_manager.deallocate_state_slot(payload["state_slot"])
-                raise
-        else:
-            result = self.engine.prefill(token_ids, sampling_params, hold_blocks=True)
+            else:
+                result = self.engine.prefill(
+                    token_ids, sampling_params, hold_blocks=True
+                )
+        finally:
+            if saved_batch is not None and scheduler is not None:
+                scheduler.max_num_batched_tokens = saved_batch
         result.setdefault("request_id", request_id)
 
         seq_id = result.get("seq_id")
@@ -716,11 +771,27 @@ class WorkerRuntime:
                     raise
                 result["kv_transfer_params"] = handoff.to_params()
                 result["transfer_id"] = handoff.transfer_id
+                LOGGER.info(
+                    "TE handoff: transfer=%s blocks=%d state=%d",
+                    handoff.transfer_id,
+                    len(handoff.remote_block_ids),
+                    handoff.remote_state_id,
+                )
             if self.pool_enabled:
                 self._retain_hold(seq_id, "pool")
-                accepted = self._submit_pool_puts(seq_id)
+                if snapshots:
+                    accepted = self._submit_snapshot_puts(seq_id, snapshots)
+                else:
+                    accepted = self._submit_pool_puts(seq_id)
                 if not accepted:
                     self._release_hold(seq_id, "pool")
+                else:
+                    LOGGER.info(
+                        "KV pool put submitted: seq=%s tasks=%d snapshots=%d",
+                        seq_id,
+                        len(accepted),
+                        len(snapshots),
+                    )
         finally:
             self._release_hold(seq_id, "prefill")
         return result
@@ -758,6 +829,117 @@ class WorkerRuntime:
         except Exception:
             LOGGER.warning("KV pool put submission failed", exc_info=True)
             return []
+
+    def _snapshot_callback(
+        self, prompt: Sequence[int], snapshots: list[tuple[str, int, int]]
+    ):
+        """Return an ``on_block_complete`` hook for ``state_snapshots=block``.
+
+        The engine exports the recurrent state at each complete block
+        boundary. Copy it into a spare state slot so the pool put can reference
+        device memory; the slot is released when the put completes.
+        """
+        if (
+            not self.pool_enabled
+            or self._state_snapshots != "block"
+            or not self.layout.state_specs
+            or self.layout.num_state_slots <= 0
+        ):
+            return None
+        block_size = self.layout.block_size
+        prompt = list(prompt)
+
+        def capture(seq: Any) -> None:
+            boundary = int(getattr(seq, "num_cached_tokens", 0))
+            if boundary <= 0 or boundary % block_size or boundary >= len(prompt):
+                return
+            hashes = self.prefix.block_hashes(prompt)[: boundary // block_size]
+            if not hashes:
+                return
+            prefix_hash = hashes[-1]
+            if any(item[0] == prefix_hash for item in snapshots):
+                return
+            block_index = boundary // block_size - 1
+            block_ids = list(getattr(seq, "block_table", ()))
+            if block_index < 0 or block_index >= len(block_ids):
+                return
+            state = getattr(seq, "state_snapshot", None)
+            slot = -1
+            if state is not None:
+                try:
+                    slot = int(self.block_manager.allocate_state_slot())
+                except (ValueError, TypeError):
+                    LOGGER.warning(
+                        "no free state slot for a block snapshot at %d", boundary
+                    )
+                    slot = -1
+                else:
+                    try:
+                        self.engine.model_runner.call("import_state", slot, state)
+                    except Exception:
+                        LOGGER.warning(
+                            "state snapshot import failed at %d", boundary,
+                            exc_info=True,
+                        )
+                        self.block_manager.deallocate_state_slot(slot)
+                        slot = -1
+            snapshots.append((prefix_hash, int(block_ids[block_index]), slot))
+            LOGGER.info(
+                "KV pool block snapshot: tokens=%d block=%d state=%d",
+                boundary,
+                int(block_ids[block_index]),
+                slot,
+            )
+
+        return capture
+
+    def _release_snapshot_slots(
+        self, snapshots: Sequence[tuple[str, int, int]]
+    ) -> None:
+        for _, _, slot in snapshots:
+            if slot >= 0:
+                try:
+                    self.block_manager.deallocate_state_slot(slot)
+                except (ValueError, TypeError):
+                    LOGGER.debug("snapshot slot %d was already released", slot)
+
+    def _submit_snapshot_puts(
+        self, seq_id: int, snapshots: Sequence[tuple[str, int, int]]
+    ) -> list[Any]:
+        seq = self._sequence_for(seq_id)
+        if seq is None:
+            self._release_snapshot_slots(snapshots)
+            return []
+        items: list[PutItem] = []
+        for prefix_hash, block_id, slot in snapshots:
+            items.append(
+                PutItem(self.prefix.kv_key(prefix_hash), self._block_segments(block_id))
+            )
+            if slot >= 0:
+                items.append(
+                    PutItem(
+                        self.prefix.state_key(prefix_hash),
+                        self._state_segments(slot),
+                    )
+                )
+        if not items:
+            self._release_snapshot_slots(snapshots)
+            return []
+        request_id = str(getattr(seq, "request_id", None) or seq.seq_id)
+        task = PoolPutTask(request_id, tuple(items), seq_id=int(seq_id))
+        self._snapshot_slots[task.task_id] = [
+            slot for _, _, slot in snapshots if slot >= 0
+        ]
+        try:
+            submitted = self.coordinator.submit_task(seq, task, self, None)
+        except Exception:
+            LOGGER.warning("KV pool snapshot put submission failed", exc_info=True)
+            submitted = False
+        if not submitted:
+            self._snapshot_slots.pop(task.task_id, None)
+            self._release_snapshot_slots(snapshots)
+            return []
+        return [task]
 
     def _build_handoff(
         self, result: Mapping[str, Any], request_id: str
@@ -807,7 +989,10 @@ class WorkerRuntime:
                 LOGGER.warning("TE notify handling failed", exc_info=True)
         self.prefill_transfer.release_timeout(now)
         after = set(self.prefill_transfer.pending_ids)
-        return sorted(before - after)
+        released = sorted(before - after)
+        if released:
+            LOGGER.info("TE notify released transfers: %s", released)
+        return released
 
     def _pending_notifies(self) -> list[Any]:
         if self.te is None:
@@ -855,6 +1040,13 @@ class WorkerRuntime:
             raise
         if request_id is not None:
             self._requests[str(request_id)] = int(seq_id)
+        LOGGER.info(
+            "TE pull complete: transfer=%s blocks=%d state=%d bytes=%d",
+            decoded.transfer_id,
+            len(decoded.local_block_ids),
+            decoded.local_state_id,
+            decoded.nbytes,
+        )
         return seq_id, list(completion)
 
     # ------------------------------------------------------------------

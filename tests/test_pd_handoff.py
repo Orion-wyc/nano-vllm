@@ -5,7 +5,10 @@ from types import SimpleNamespace
 
 import torch
 
-from nanovllm.serving.kv_registry import LiveKVRegistry
+from nanovllm.serving.kv_registry import (
+    LiveKVRegistry,
+    merge_registration_segments,
+)
 from nanovllm.serving.layout import KVLayout
 from nanovllm.serving.pd_handoff import PDHandoff
 from nanovllm.serving.te_worker import (
@@ -100,6 +103,29 @@ def make_handoff(
     return prefill, handoff, pinned, unpinned
 
 
+class RegistrationAlignmentTests(unittest.TestCase):
+    def test_merges_overlapping_aligned_regions(self):
+        alignment = 1 << 20
+        regions = merge_registration_segments(
+            [(alignment + 128, 256), (alignment + 64, 1024)],
+            alignment=alignment,
+        )
+        self.assertEqual(regions, ((alignment, alignment),))
+
+    def test_keeps_disjoint_regions_separate(self):
+        alignment = 1 << 20
+        regions = merge_registration_segments(
+            [(0, 128), (3 * alignment, 128)], alignment=alignment
+        )
+        self.assertEqual(
+            regions, ((0, alignment), (3 * alignment, alignment))
+        )
+
+    def test_rejects_bad_alignment(self):
+        with self.assertRaises(ValueError):
+            merge_registration_segments([(0, 16)], alignment=3)
+
+
 class LiveKVRegistryTests(unittest.TestCase):
     def test_registers_all_planes_and_states(self):
         te, layout, registry, kv_cache, state_tensors = make_world()
@@ -114,11 +140,22 @@ class LiveKVRegistryTests(unittest.TestCase):
 
         self.assertEqual(len(te.registered), 1)
         ptrs, sizes = te.registered[0]
-        self.assertEqual(len(ptrs), layout.num_planes + len(layout.state_specs))
-        for size in sizes[: layout.num_planes]:
-            self.assertEqual(size, layout.layer_stride)
-        for spec, size in zip(layout.state_specs, sizes[layout.num_planes :]):
-            self.assertEqual(size, state_tensors[spec.name].nbytes)
+        regions = list(zip(ptrs, sizes))
+        self.assertTrue(
+            any(
+                ptr <= int(kv_cache.data_ptr())
+                and int(kv_cache.data_ptr()) + int(kv_cache.nbytes) <= ptr + size
+                for ptr, size in regions
+            )
+        )
+        for tensor in state_tensors.values():
+            self.assertTrue(
+                any(
+                    ptr <= int(tensor.data_ptr())
+                    and int(tensor.data_ptr()) + int(tensor.nbytes) <= ptr + size
+                    for ptr, size in regions
+                )
+            )
         self.assertEqual(registry.state_bytes, sum(registry.state_slot_bytes))
 
         metadata = registry.agent_metadata()

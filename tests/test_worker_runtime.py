@@ -41,6 +41,8 @@ class FakeModelRunner:
         self.calls.append((name, args))
         if name == "run":
             return [7] * len(args[0])
+        if name == "export_state":
+            return ["state"]
         return None
 
 
@@ -189,11 +191,14 @@ class FakeModel:
         )
 
 
-def make_config(role="kv_producer", pool=False):
+def make_config(role="kv_producer", pool=False, state_snapshots=None):
     payload = {"kv_connector": CONNECTOR, "kv_role": role}
     if pool:
         payload["kv_connector"] = STORE_CONNECTOR
-        payload["kv_connector_extra_config"] = {"pool": {"enabled": True}}
+        extra = {"pool": {"enabled": True}}
+        if state_snapshots is not None:
+            extra["prefix"] = {"state_snapshots": state_snapshots}
+        payload["kv_connector_extra_config"] = extra
     return KVTransferConfig.from_dict(payload)
 
 
@@ -240,6 +245,7 @@ class RuntimeTestBase(unittest.TestCase):
         layout=None,
         client=None,
         te=None,
+        state_snapshots=None,
     ):
         engine = make_engine(kv_cache=kv_cache)
         layout = layout or make_layout(engine.model_runner.kv_cache)
@@ -257,7 +263,7 @@ class RuntimeTestBase(unittest.TestCase):
             kwargs["notify_timeout_s"] = notify_timeout_s
         runtime = WorkerRuntime(
             engine,
-            make_config(role=role, pool=pool),
+            make_config(role=role, pool=pool, state_snapshots=state_snapshots),
             layout=layout,
             pool_client=client,
             pool_worker=worker,
@@ -500,6 +506,57 @@ class StatePoolTests(RuntimeTestBase):
         self.assertEqual(items[-1].key, state_key)
         self.assertEqual(len(items[-1].segments), 2)
         self.assertIn(payload["state_slot"], engine.scheduler.block_manager.used_state_slots)
+
+    def test_block_snapshots_write_every_complete_boundary(self):
+        engine = make_engine()
+        engine.model_runner.model = FakeModel()
+        conv = engine.model_runner.model.model.language_model.layers[
+            0
+        ].linear_attn.conv_state
+        recurrent = engine.model_runner.model.model.language_model.layers[
+            0
+        ].linear_attn.recurrent_state
+        layout = KVLayout.from_tensors(
+            engine.model_runner.kv_cache,
+            {
+                "layer0.conv_state": conv,
+                "layer0.recurrent_state": recurrent,
+            },
+            scope="state-scope",
+        )
+        client = FakePoolClient()
+        client.put_result = [True] * 8
+        worker = ImmediatePoolWorker(client)
+        runtime = WorkerRuntime(
+            engine,
+            make_config(
+                role="kv_consumer", pool=True, state_snapshots="block"
+            ),
+            layout=layout,
+            pool_client=client,
+            pool_worker=worker,
+            te=FakeTE(),
+            engine_id="worker-state",
+        )
+
+        runtime.prefill(list(range(12)), SamplingParams(max_tokens=2))
+
+        self.assertEqual(len(worker.tasks), 1)
+        task = worker.tasks[0]
+        keys = [item.key for item in task.items]
+        self.assertEqual(len(keys), 4)
+        self.assertTrue(keys[0].startswith("nano:kv:v1:state-scope:"))
+        self.assertTrue(keys[1].startswith("nano:state:v1:state-scope:"))
+        self.assertTrue(keys[2].startswith("nano:kv:v1:state-scope:"))
+        self.assertTrue(keys[3].startswith("nano:state:v1:state-scope:"))
+        self.assertEqual(len(task.items[1].segments), 2)
+        self.assertEqual(len(task.items[3].segments), 2)
+        self.assertEqual(len(runtime._snapshot_slots[task.task_id]), 2)
+
+        runtime.poll_puts()
+
+        self.assertEqual(runtime._snapshot_slots, {})
+        self.assertEqual(engine.scheduler.block_manager.used_state_slots, set())
 
     def test_pool_put_includes_final_state_item(self):
         runtime, engine, client, worker = self._state_runtime()

@@ -17,6 +17,41 @@ import torch
 from .layout import KVLayout, StateSpec
 from .pd_handoff import AgentMetadata
 
+# Ascend HIXL only exports memory at the start of an aligned allocation; small
+# tensors allocated inside a block must be registered through the enclosing
+# 2 MiB block. The same granularity is used by Mooncake's store registration.
+REGISTRATION_ALIGNMENT = 2 << 20
+
+
+def merge_registration_segments(
+    segments: Sequence[tuple[int, int]],
+    alignment: int = REGISTRATION_ALIGNMENT,
+) -> tuple[tuple[int, int], ...]:
+    """Align ``(ptr, nbytes)`` regions and merge every overlap or adjacency."""
+    if alignment <= 0 or alignment & (alignment - 1):
+        raise ValueError("alignment must be a positive power of two")
+    spans: list[tuple[int, int]] = []
+    for ptr, nbytes in segments:
+        if ptr < 0:
+            raise ValueError(f"segment pointer must be non-negative, got {ptr}")
+        if nbytes <= 0:
+            raise ValueError(f"segment size must be positive, got {nbytes}")
+        start = ptr // alignment * alignment
+        end = (ptr + nbytes + alignment - 1) // alignment * alignment
+        spans.append((start, end))
+    if not spans:
+        return ()
+    spans.sort()
+    merged: list[list[int]] = [list(spans[0])]
+    for start, end in spans[1:]:
+        current = merged[-1]
+        if start <= current[1]:
+            current[1] = max(current[1], end)
+        else:
+            merged.append([start, end])
+    return tuple((start, end - start) for start, end in merged)
+
+
 
 def _normalize_state_tensors(
     layout: KVLayout,
@@ -237,16 +272,23 @@ class LiveKVRegistry:
         return len(self.plane_bases)
 
     def register(self) -> None:
-        """Register every KV plane and state tensor; safe to call twice."""
+        """Register every KV plane and state tensor; safe to call twice.
+
+        The whole KV tensor is registered as one region. Ascend HIXL rejects
+        per-plane registrations whose base address is not aligned to its
+        internal granularity, while a region covering the full allocation is
+        accepted; transfer ranges may still target any plane inside it.
+        """
         if self._registered:
             return
-        ptrs = list(self.plane_bases)
-        sizes = [self.layout.layer_stride] * self.num_planes
+        raw = [(int(self.kv_cache.data_ptr()), int(self.kv_cache.nbytes))]
         for spec in self.layout.state_specs:
             tensor = self.state_tensors[spec.name]
-            ptrs.append(int(tensor.data_ptr()))
-            sizes.append(int(tensor.nbytes))
-        self.te.register(ptrs, sizes)
+            raw.append((int(tensor.data_ptr()), int(tensor.nbytes)))
+        regions = merge_registration_segments(raw)
+        self.te.register(
+            [ptr for ptr, _ in regions], [size for _, size in regions]
+        )
         self._registered = True
 
     def block_segments(self, block_id: int) -> tuple[tuple[int, int], ...]:

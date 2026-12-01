@@ -31,6 +31,8 @@ FILES=(
   scripts/verify_nanorouter_prereq.py
   scripts/verify_nanorouter_native_query.py
   scripts/verify_nanorouter_prefix_match.py
+  scripts/probe_te_register.py
+  scripts/inspect_pool_keys.py
   tests/test_layout.py
   tests/test_kv_transfer_config.py
   tests/test_prefix_key_parity.py
@@ -67,7 +69,7 @@ cat >"$TMP_CONFIG" <<'JSON'
   "tenant_id": "default"
 }
 JSON
-MOONCAKE_CONFIG_PATH="$TMP_CONFIG" "$PYTHON" scripts/verify_nanorouter_prereq.py
+"$PYTHON" scripts/verify_nanorouter_prereq.py --config "$TMP_CONFIG"
 
 echo "== Native query end-to-end =="
 "$PYTHON" scripts/verify_nanorouter_native_query.py

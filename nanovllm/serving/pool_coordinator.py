@@ -116,37 +116,8 @@ class KVPoolCoordinator:
                 raise TypeError(
                     "connector.build_put_task must return a PoolPutTask or None"
                 )
-            if task.task_id in self._ledger:
-                raise ValueError(f"duplicate put task id {task.task_id!r}")
-
-            pinned = False
-            submitted = False
-            try:
-                self._pin(seq)
-                pinned = True
-                submitted = bool(self._submit(connector, task))
-            except Exception:
-                LOGGER.warning(
-                    "KV pool put submission failed for request %s",
-                    task.request_id,
-                    exc_info=True,
-                )
-                submitted = False
-
-            if not submitted:
-                if pinned:
-                    self._safe_unpin(seq)
-                continue
-
-            self._ledger[task.task_id] = _PutEntry(
-                task=task,
-                seq=seq,
-                connector=connector,
-                event=kv_write_done_event,
-            )
-            self._connectors[id(connector)] = connector
-            self._event_add(kv_write_done_event)
-            accepted.append(task)
+            if self.submit_task(seq, task, connector, kv_write_done_event):
+                accepted.append(task)
 
         if (
             kv_write_done_event is not None
@@ -155,6 +126,54 @@ class KVPoolCoordinator:
         ):
             _set_event(kv_write_done_event)
         return accepted
+
+    def submit_task(
+        self,
+        seq: Any,
+        task: PoolPutTask,
+        connector: PutConnector,
+        kv_write_done_event: Any | None = None,
+    ) -> bool:
+        """Pin ``seq`` and submit one already-built put task.
+
+        Used by callers that build several tasks for one sequence, such as the
+        per-block state snapshots written when ``state_snapshots == "block"``.
+        """
+        if not isinstance(task, PoolPutTask):
+            raise TypeError("task must be a PoolPutTask")
+        if connector is None:
+            raise TypeError("connector must not be None")
+        if task.task_id in self._ledger:
+            raise ValueError(f"duplicate put task id {task.task_id!r}")
+
+        pinned = False
+        submitted = False
+        try:
+            self._pin(seq)
+            pinned = True
+            submitted = bool(self._submit(connector, task))
+        except Exception:
+            LOGGER.warning(
+                "KV pool put submission failed for request %s",
+                task.request_id,
+                exc_info=True,
+            )
+            submitted = False
+
+        if not submitted:
+            if pinned:
+                self._safe_unpin(seq)
+            return False
+
+        self._ledger[task.task_id] = _PutEntry(
+            task=task,
+            seq=seq,
+            connector=connector,
+            event=kv_write_done_event,
+        )
+        self._connectors[id(connector)] = connector
+        self._event_add(kv_write_done_event)
+        return True
 
     def poll_puts(
         self, completions: Sequence[PutCompletion] | None = None

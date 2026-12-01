@@ -663,9 +663,26 @@ export MOONCAKE_CONFIG_PATH=/path/to/mooncake.json
 | Mooncake Python 包 | `mooncake-transfer-engine-npu==0.3.14` |
 | Mooncake Rust crate | GitHub `kvcache-ai/Mooncake` tag `v0.3.14` |
 
+### 5.5 已完成的验证
+
+| 项 | 方式 | 结果 |
+| --- | --- | --- |
+| Python 环境 | `python3 -m venv .venv` + `pip install -r requirements.txt` | torch `2.9.0+cpu`、torch_npu `2.9.0.post9` |
+| Mooncake Python 客户端 | `MooncakeDistributedStore.setup/put/get/batch_is_exist` | `setup=0`，读写与存在性查询正常 |
+| Rust crate 编译 | `mooncake_store` tag `v0.3.14`，`dlopen` feature | 编译通过，无 bindgen/libclang |
+| Rust 加载运行库 | `MOONCAKE_STORE_LIBRARY` 指向 wheel 内 `libmooncake_store.so` | `MooncakeStore::new/setup/health_check` 成功 |
+| 跨进程查询 | Python 写入并保持存活，Rust `batch_is_exist` | `hits=[true, false]`，与 Python 结果一致 |
+
+验证过程中确认了两个容易踩错的行为：
+
+- `batch_is_exist` 的参数是 `&[&str]`，不是 `&[String]`。
+- 经典 Store 的对象落在写入 client 的 segment 里，写入进程退出后对象不可见；跨进程验证必须让写入端保持存活。
+
+---
+
 ## 6. 关键流程
 
-### 5.1 普通请求
+### 6.1 普通请求
 
 ```mermaid
 sequenceDiagram
@@ -680,7 +697,7 @@ sequenceDiagram
     R-->>C: SSE / JSON
 ```
 
-### 5.2 池化写入
+### 6.2 池化写入
 
 ```mermaid
 sequenceDiagram
@@ -697,7 +714,7 @@ sequenceDiagram
     E->>BM: unpin_blocks
 ```
 
-### 5.3 TE Pull
+### 6.3 TE Pull
 
 ```mermaid
 sequenceDiagram
@@ -715,31 +732,182 @@ sequenceDiagram
 
 ---
 
-## 7. 实施阶段
+## 7. 实施计划
 
-| 阶段 | 内容 | 验收 |
-| --- | --- | --- |
-| A0 | `nanorouter/` 骨架、配置、tokenizer、chat template、`.venv` 与 `requirements.txt`、crate 探针 | token IDs 与 Python 一致；crate 能加载 wheel 内库 |
-| A1 | worker 注册、健康、断路器、inflight、普通代理 | 杀掉 worker 后不再派发 |
-| A2 | `mooncake_store` 客户端、链式哈希、PrefixPlan | Rust key 与 Python 一致；写入端存活时跨进程查询一致 |
-| A3 | prefix_aware、P/D 编排、SSE、usage | 相同前缀第二次命中；P/D 通过 |
-| B0 | `layout.py`、内部 API、`kv-transfer-config` 解析 | Router 能发现布局；配置错误拒绝启动 |
-| B1 | TE 注册、handoff、D Pull、Notify | D 直拉成功；P 收到 notify 后才释放 |
-| B2 | 池化客户端、异步 Get/Put、pin/unpin、调度状态 | 第二次相同前缀命中池化；无 pin 泄漏 |
-| C | A+B 联调、脚本、文档 | 新路径端到端通过 |
+### 7.1 已完成的前置
 
-依赖：
+- 仓库根目录 `.venv` 和 `requirements.txt`。
+- Mooncake master + Python 客户端的读写与存在性查询。
+- Rust `mooncake_store` crate 的 `dlopen` 探针和跨进程查询。
+
+### 7.2 任务分解
+
+#### A0 nanorouter 骨架与契约
+
+文件：
+
+- `nanorouter/Cargo.toml`
+- `nanorouter/src/main.rs`
+- `nanorouter/src/config.rs`
+- `nanorouter/src/tokenizer.rs`
+- `nanorouter/src/prefix/keys.rs`
+
+Python 侧：
+
+- `tests/test_tokenizer_parity.py`
+- `tests/test_prefix_key_parity.py`
+
+完成标准：
+
+- 配置缺失、`MOONCAKE_CONFIG_PATH` 非法、tokenizer 缺失时启动失败。
+- 同一 prompt 的 token IDs 与 Python 一致。
+- 同一 token 序列的 prefix key 与 Python 逐字节一致。
+
+#### A1 Regular 模式
+
+文件：
+
+- `nanorouter/src/registry.rs`
+- `nanorouter/src/health.rs`
+- `nanorouter/src/breaker.rs`
+- `nanorouter/src/selection.rs`
+- `nanorouter/src/proxy.rs`
+- `nanorouter/src/metrics.rs`
+- `nanorouter/src/server.rs`
+
+完成标准：
+
+- `/v1/completions`、`/v1/chat/completions`、SSE、usage 正常。
+- 多 worker 轮询与最小负载选路正常。
+- 杀掉 worker 后断路器打开，不再派发。
+- 启动时布局不一致拒绝启动。
+
+#### A2 前缀匹配
+
+文件：
+
+- `nanorouter/src/prefix/mooncake.rs`
+- `nanorouter/src/prefix/matcher.rs`
+
+Python 侧：
+
+- `/internal/generate` 接收并校验 `prefix_match`。
+
+完成标准：
+
+- `mooncake_store` 批量查询与 Python 一致。
+- 连续截断、state 边界、`H/S`、reason 正确。
+- 只有一块命中时不下发 `prefix_match`。
+- 查询失败或超时按未命中处理。
+
+#### A3 P/D 编排
+
+文件：
+
+- `nanorouter/src/pd.rs`
+- `nanorouter/src/selection.rs` 的 D 侧选择
+
+完成标准：
+
+- P 成功后选 D，`kv_transfer_params` 原样透传。
+- P 失败按预算重试，D 不可用返回 `no_decode_worker`。
+- 流式和非流式 usage 正确。
+
+#### B0 worker 内部接口与布局
+
+文件：
+
+- `nanovllm/serving/layout.py`
+- `nanovllm/serving/kv_transfer_config.py`
+- `nanovllm/serving/api_server.py`
+- `nanovllm/engine/model_runner.py` 的地址暴露
+
+完成标准：
+
+- `/internal/info` 返回 scope、block size、fingerprint、能力。
+- `kv-transfer-config` 缺失字段用默认值，未知字段报错。
+- Router 能发现布局；不一致拒绝启动。
+
+#### B1 TE 传输
+
+文件：
+
+- `nanovllm/serving/transfer_engine.py`
+- `nanovllm/serving/kv_registry.py`
+- `nanovllm/serving/pd_handoff.py`
+- `nanovllm/serving/pd_worker.py`
+
+完成标准：
+
+- P 注册 KV/state，D 按平面 Pull，直写本地显存。
+- D 完成后 Notify，P 收到后才释放。
+- fingerprint 不一致拒绝交接。
+- 超时能释放 pin。
+
+#### B2 KV 池化
+
+文件：
+
+- `nanovllm/serving/kv_pool.py`
+- `nanovllm/serving/kv_pool_worker.py`
+- `nanovllm/serving/pool_coordinator.py`
+- `nanovllm/engine/block_manager.py`、`sequence.py`、`scheduler.py`、`llm_engine.py`
+
+完成标准：
+
+- 第二次相同前缀命中池化，prefill token 数下降。
+- Put 异步完成，失败不影响生成。
+- Get 失败降级为完整 prefill。
+- 无 pin 泄漏、无悬挂任务。
+
+#### C 联调与收尾
+
+- 新增 `scripts/verify_nanorouter_regular.py`、`verify_nanorouter_prefix.py`、`verify_nanorouter_pd.py`、`verify_nanorouter_pool.py`。
+- 指标：前缀命中、查询耗时、TE 字节数、Pull 等待、池化成功率。
+- 更新 README 和设计文档。
+- NPU 双卡验证与性能冒烟。
+
+### 7.3 顺序与依赖
 
 ```text
-A0 -> A1 -> A2 -> A3
-B0 -> B1
-B0 -> B2
-A1 + B0 -> 普通请求联调
-A3 + B0 + B1 -> PD 联调
-B2 -> 池化联调
+A0 ──> A1 ──> A2 ──> A3
+ │
+B0 ──> B1
+ │
+ └──> B2
+A1 + B0 ──> Regular 联调
+A3 + B0 + B1 ──> PD 联调
+B2 ──> 池化联调
+全部 ──> C
 ```
 
----
+- A0 和 B0 可以并行。
+- A2 依赖 A0 的 key 和 B0 的布局。
+- A3 依赖 A2、A1 和 B1 的交接结构。
+- B2 依赖 B0 的布局和块管理改造。
+- C 必须等 A3、B2 完成。
+
+### 7.4 验证分层
+
+| 层级 | 内容 |
+| --- | --- |
+| Rust 单测 | key、config、matcher、breaker、selection |
+| Python 单测 | layout、kv-transfer-config、pool client、TE ranges |
+| 跨语言 | token IDs、prefix key、`batch_is_exist` |
+| 组件 | FakeStore/FakeTE，覆盖短读、超时、异常、布局不一致 |
+| 端到端 | 单卡 Regular、双卡 PD、池化命中 |
+| 稳定性 | 20 次重复请求，block/pin 计数归零 |
+
+### 7.5 里程碑
+
+| 里程碑 | 内容 |
+| --- | --- |
+| M0 | 环境与契约（部分已完成） |
+| M1 | Regular 端到端 |
+| M2 | 前缀匹配端到端 |
+| M3 | PD + TE 端到端 |
+| M4 | 池化端到端 |
+| M5 | 联调、文档、NPU 验证 |
 
 ## 8. 决策
 
